@@ -28,7 +28,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
 
       - name: Build with PyInstaller (spec)
         run: pyinstaller lanchat.spec --noconfirm --clean
@@ -37,11 +36,15 @@ jobs:
         run: dir dist\
         shell: cmd
 
+      - name: Package lanchat.zip (no compression)
+        shell: pwsh
+        run: Compress-Archive -Path dist\lanchat.exe, config.toml -DestinationPath lanchat.zip -CompressionLevel NoCompression -Force
+
       - name: Upload artifact (always)
         uses: actions/upload-artifact@v4
         with:
           name: lanchat-windows
-          path: dist/lanchat.exe
+          path: lanchat.zip
           retention-days: 14
 
       # 只有打 tag 才发 Release
@@ -50,6 +53,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/lanchat.exe
+          files: lanchat.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
