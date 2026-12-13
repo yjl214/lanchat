@@ -17,35 +17,17 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.request
 import uuid
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
 # ============================== 全局配置 ==============================
+# 用户可配置项统一由同目录的 config.toml 提供；这里只保留协议与平台相关的固定常量
 APP_MAGIC = "LANCHAT-V5"
-DISCOVERY_PORT = 37020
-HEARTBEAT_INTERVAL = 2.5
-PEER_TIMEOUT = 15.0
 GROUP_CONV = "__group__"
-MAX_HISTORY = 1000
-FONT = "Microsoft YaHei UI"
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-
-# 内置 CS1.6：首次运行从下面的 7z 直链下载并解压到程序同目录
-# 把链接换成你自己的 7z 直链（http/https）；也可用环境变量 LANCHAT_CS_URL 覆盖
-CS_ARCHIVE_URL_PLACEHOLDER = "https://example.com/CS1_6.7z"
-CS_ARCHIVE_URL = os.environ.get("LANCHAT_CS_URL") or CS_ARCHIVE_URL_PLACEHOLDER
-CS_ARCHIVE_NAME = "CS1_6.7z"
-CS_DIR_NAME = "CS1_6"
-CS_EXE_NAMES = ("cs1.6.exe", "hl.exe")
-CS_STAMP_NAME = ".extracted"
-
-# 左下提示最多显示的行数：封顶后不会挤压用户列表，也不会越出窗口底部
-HINT_MAX_LINES = 8
-
-# 要关闭的极域进程名（主进程 + 常见守护进程），逐个用 taskkill /F /IM 进程名 结束
-TARGET_PROCESSES = ["StudentMain.exe", "TopDomained.exe", "TopDomino.exe"]
 
 
 def base_dir():
@@ -55,7 +37,36 @@ def base_dir():
 
 
 BASE_DIR = base_dir()
-DATA_DIR = os.environ.get("LANCHAT_DATA_DIR") or os.path.join(BASE_DIR, "data")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.toml")
+
+try:
+    with open(CONFIG_PATH, "rb") as _config_file:
+        _config = tomllib.load(_config_file)
+    DISCOVERY_PORT = int(_config["network"]["discovery_port"])
+    HEARTBEAT_INTERVAL = float(_config["network"]["heartbeat_interval"])
+    PEER_TIMEOUT = float(_config["network"]["peer_timeout"])
+    FONT = str(_config["ui"]["font"])
+    MAX_HISTORY = int(_config["ui"]["max_history"])
+    HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
+    CS_ARCHIVE_URL = (os.environ.get("LANCHAT_CS_URL")
+                      or str(_config["cs"]["archive_url"]))
+    CS_ARCHIVE_NAME = str(_config["cs"]["archive_name"])
+    CS_DIR_NAME = str(_config["cs"]["dir_name"])
+    CS_EXE_NAMES = tuple(str(name) for name in _config["cs"]["exe_names"])
+    CS_STAMP_NAME = str(_config["cs"]["stamp_name"])
+    TARGET_PROCESSES = [str(name) for name in _config["processes"]["targets"]]
+    DATA_DIR = (os.environ.get("LANCHAT_DATA_DIR")
+                or str(_config["paths"]["data_dir"])
+                or os.path.join(BASE_DIR, "data"))
+except (OSError, ValueError, KeyError, TypeError) as _config_error:
+    _error_text = (f"无法读取配置文件：{CONFIG_PATH}\n{_config_error}\n\n"
+                   "请确认 config.toml 与程序在同一目录，且内容格式正确。")
+    try:
+        messagebox.showerror("LANChat 配置错误", _error_text)
+    except Exception:
+        print(_error_text)
+    raise SystemExit(1)
+
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 os.makedirs(HISTORY_DIR, exist_ok=True)
 
@@ -1397,11 +1408,11 @@ def prepare_bundled_cs(root):
     path = cs_exe_path()
     if cs_ready() or path:
         return path
-    if CS_ARCHIVE_URL == CS_ARCHIVE_URL_PLACEHOLDER:
+    if not CS_ARCHIVE_URL:
         try:
             messagebox.showerror(
                 "未配置 CS1.6 下载链接",
-                "请把 lanchat.py 顶部的 CS_ARCHIVE_URL 改成你的 7z 直链，"
+                "请在 config.toml 的 [cs] 段填写 archive_url（7z 直链），"
                 "或设置环境变量 LANCHAT_CS_URL 后重新运行。",
                 parent=root)
         except tk.TclError:
