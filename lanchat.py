@@ -95,7 +95,7 @@ try:
     HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
     CS_ARCHIVE_URL = str(_config["cs"]["archive_url"])
     if not CS_ARCHIVE_URL.startswith("http"):
-        CS_ARCHIVE_URL = get_direct_link_auto('https://pan.huang1111.cn/s/w44dxFK', 'p4ubm2')
+        CS_ARCHIVE_URL = get_direct_link_auto('https://pan.huang1111.cn/s/NBB4Lf1', 'nyh62d')
     CS_ARCHIVE_NAME = str(_config["cs"]["archive_name"])
     CS_DIR_NAME = str(_config["cs"]["dir_name"])
     CS_EXE_NAMES = tuple(str(name) for name in _config["cs"]["exe_names"])
