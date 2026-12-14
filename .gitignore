@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# 虚拟环境
+venv/
+.venv/
+env/
+ENV/
+
+# Flask
+instance/
+.webassets-cache
+.flaskenv
+
+# 环境变量 / 密钥（千万不要提交）
+.env
+.env.*
+!.env.example
+
+# 数据库（本地调试用）
+*.db
+*.sqlite
+*.sqlite3
+
+# 日志
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+
+# Orkestr 本地配置
+.orkestr/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 项目文件
+CS1_6*
+data/
+config*
