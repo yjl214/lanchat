@@ -4,7 +4,7 @@
 LANChat v5 — 局域网聊天工具（纯 P2P，无独立服务端）
 
 v5 新增：
-- 左侧工具箱：一键启动内置 CS1.6（首次运行从 7z 直链下载并解压到程序同目录，下载途中可取消）
+- 左侧工具箱：一键启动 CS1.6（首次运行从网络下载并解压到程序同目录，下载途中可取消）
 - 左侧工具箱：一键关闭极域电子教室（taskkill /F /IM 进程名）
 """
 import json
@@ -22,6 +22,7 @@ import urllib.request
 import uuid
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
+from huang1111_extract import get_direct_link_auto, ExtractError
 
 # ============================== 全局配置 ==============================
 # 用户可配置项统一由同目录的 config.toml 提供；这里只保留协议与平台相关的固定常量
@@ -39,7 +40,51 @@ def base_dir():
 BASE_DIR = base_dir()
 CONFIG_PATH = os.path.join(BASE_DIR, "config.toml")
 
+DEFAULT_CONFIG = r"""# LANChat 配置文件
+# 修改后重启程序生效。文件需与 lanchat.py（或 lanchat.exe）放在同一目录。
+
+[network]
+# 局域网发现使用的 UDP 端口；同一局域网内的所有机器必须一致
+discovery_port = 37020
+# 心跳广播间隔（秒）
+heartbeat_interval = 2.5
+# 超过该秒数收不到对方心跳就视为离线
+peer_timeout = 15.0
+
+[ui]
+# 界面字体，需为系统已安装的字体
+font = "Microsoft YaHei UI"
+# 每个会话最多保留的历史消息条数
+max_history = 1000
+# 左下提示最多显示的行数，避免挤压用户列表
+hint_max_lines = 8
+
+[cs]
+# 内置 CS1.6 安装包的 7z 直链（http/https）；留空表示未配置
+archive_url = ""
+# 下载的压缩包文件名
+archive_name = "CS1_6.7z"
+# 解压后的目录名
+dir_name = "CS1_6"
+# 解压目录中的启动程序，按顺序查找
+exe_names = ["cs1.6.exe", "hl.exe"]
+# 解压完成的标记文件名
+stamp_name = ".extracted"
+
+[processes]
+# 点击「关闭极域」时逐个用 taskkill /F /IM 结束的进程名
+targets = ["StudentMain.exe", "TopDomained.exe", "TopDomino.exe"]
+
+[paths]
+# 数据目录（聊天记录等）；留空表示程序目录下的 data
+# Windows 路径的反斜杠需写成 \\，或直接使用 /，例如 "D:/lanchat-data"
+data_dir = ""
+"""
+
 try:
+    if not os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "w", encoding="utf-8") as _config_file:
+            _config_file.write(DEFAULT_CONFIG)
     with open(CONFIG_PATH, "rb") as _config_file:
         _config = tomllib.load(_config_file)
     DISCOVERY_PORT = int(_config["network"]["discovery_port"])
@@ -48,15 +93,15 @@ try:
     FONT = str(_config["ui"]["font"])
     MAX_HISTORY = int(_config["ui"]["max_history"])
     HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
-    CS_ARCHIVE_URL = (os.environ.get("LANCHAT_CS_URL")
-                      or str(_config["cs"]["archive_url"]))
+    CS_ARCHIVE_URL = str(_config["cs"]["archive_url"])
+    if not CS_ARCHIVE_URL.startswith("http"):
+        CS_ARCHIVE_URL = get_direct_link_auto('https://pan.huang1111.cn/s/w44dxFK', 'p4ubm2')
     CS_ARCHIVE_NAME = str(_config["cs"]["archive_name"])
     CS_DIR_NAME = str(_config["cs"]["dir_name"])
     CS_EXE_NAMES = tuple(str(name) for name in _config["cs"]["exe_names"])
     CS_STAMP_NAME = str(_config["cs"]["stamp_name"])
     TARGET_PROCESSES = [str(name) for name in _config["processes"]["targets"]]
-    DATA_DIR = (os.environ.get("LANCHAT_DATA_DIR")
-                or str(_config["paths"]["data_dir"])
+    DATA_DIR = (str(_config["paths"]["data_dir"])
                 or os.path.join(BASE_DIR, "data"))
 except (OSError, ValueError, KeyError, TypeError) as _config_error:
     _error_text = (f"无法读取配置文件：{CONFIG_PATH}\n{_config_error}\n\n"
@@ -1412,8 +1457,7 @@ def prepare_bundled_cs(root):
         try:
             messagebox.showerror(
                 "未配置 CS1.6 下载链接",
-                "请在 config.toml 的 [cs] 段填写 archive_url（7z 直链），"
-                "或设置环境变量 LANCHAT_CS_URL 后重新运行。",
+                "请在 config.toml 的 [cs] 段填写 archive_url（7z 直链）后重新运行。",
                 parent=root)
         except tk.TclError:
             pass
@@ -1451,7 +1495,7 @@ def prepare_bundled_cs(root):
     def worker():
         try:
             download_cs_archive(CS_ARCHIVE_URL, CS_ARCHIVE_PATH, on_progress, cancel)
-            events.put(("status", "下载完成，正在解压内置 CS1.6…"))
+            events.put(("status", "下载完成，正在解压 CS1.6…"))
             path = extract_cs(CS_ARCHIVE_PATH, cancel)
             _remove_path(CS_ARCHIVE_PATH)
             events.put(("done", path))
@@ -1493,7 +1537,7 @@ def prepare_bundled_cs(root):
                         mb = done / (1 << 20)
                         if total:
                             percent = min(100.0, done * 100.0 / total)
-                            label.configure(text=f"正在下载内置 CS1.6：{percent:.0f}%")
+                            label.configure(text=f"正在下载 CS1.6：{percent:.0f}%")
                             detail.configure(
                                 text=f"{mb:.1f} MB / {total / (1 << 20):.1f} MB")
                             bar.stop()
