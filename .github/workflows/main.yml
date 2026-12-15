@@ -30,7 +30,11 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build with PyInstaller (spec)
-        run: pyinstaller lanchat.spec --noconfirm --clean
+        run: python -m PyInstaller lanchat.spec --noconfirm --clean
+
+      # config.toml 不纳入版本库，运行程序时若缺失会自动生成默认配置
+      - name: Generate default config.toml
+        run: python -c "import lanchat"
 
       - name: List dist output (debug)
         run: dir dist\
