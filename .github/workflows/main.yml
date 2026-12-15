@@ -8,12 +8,25 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      sync_tag:
+        description: '仅把某个已有 tag 的 Release 补同步到 Gitee（留空=正常构建）'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+# 只改这一个已有文件：Gitee 仓库信息填这里，令牌放仓库 Settings → Secrets → GITEE_TOKEN
+env:
+  GITEE_OWNER: 'yjl214'            # Gitee 用户名/组织名；若与 GitHub 不同请修改
+  GITEE_REPO: 'lanchat'            # Gitee 仓库名
+  GITEE_BRANCH: 'master'           # Gitee 默认分支；同名 tag 不存在时基于它创建
+
 jobs:
   build:
+    # 手动「补同步」时跳过 Windows 构建，直接复用 GitHub Release 里的 lanchat.zip
+    if: github.event_name != 'workflow_dispatch' || inputs.sync_tag == ''
     runs-on: windows-latest
 
     steps:
@@ -41,9 +54,9 @@ jobs:
         run: dir dist\
         shell: cmd
 
-      - name: Package lanchat.zip (no compression)
+      - name: Package lanchat.zip (optimal compression)
         shell: pwsh
-        run: Compress-Archive -Path dist\lanchat.exe, config.toml -DestinationPath lanchat.zip -CompressionLevel NoCompression -Force
+        run: Compress-Archive -Path dist\lanchat.exe, config.toml -DestinationPath lanchat.zip -CompressionLevel Optimal -Force
 
       - name: Upload artifact (always)
         uses: actions/upload-artifact@v4
@@ -61,3 +74,115 @@ jobs:
           files: lanchat.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────
+  # GitHub 打 tag 发版后，把同一份 lanchat.zip 同步成 Gitee Release
+  # 不新增文件、不引入第三方 Action，全部用 Gitee OpenAPI v5
+  # ─────────────────────────────────────────────────────────────
+  sync-gitee:
+    needs: build
+    # build 失败时不同步；补同步场景下 build 被跳过也要继续执行
+    if: |
+      always() &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (startsWith(github.ref, 'refs/tags/') || inputs.sync_tag != '')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitee-release-${{ inputs.sync_tag || github.ref_name }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Guard (未配令牌则跳过，不影响发版)
+        id: guard
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::warning::未配置 GITEE_TOKEN，跳过 Gitee 同步"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve tag
+        id: meta
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          echo "tag=${{ inputs.sync_tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Read GitHub Release & download lanchat.zip
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p assets
+          # needs: build 保证 Create Release 已完成；补同步时直接读历史 Release
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+             --json name,body,isPrerelease > gh_release.json
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+             --dir assets --pattern 'lanchat.zip' --clobber
+          test -f assets/lanchat.zip || {
+            echo "::error::GitHub Release $TAG 中没有 lanchat.zip"; exit 1;
+          }
+          echo "size=$(stat -c%s assets/lanchat.zip) bytes"
+
+      - name: Create or update Gitee Release (idempotent)
+        id: rel
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases"
+
+          # 同名 tag 已存在则复用，避免重跑时创建失败
+          RID=$(curl -fsS --retry 3 --retry-delay 5 \
+                "$API?access_token=$GITEE_TOKEN&per_page=100" \
+                | jq -r --arg t "$TAG" 'map(select(.tag_name == $t)) | .[0].id // empty' | head -1)
+
+          NAME=$(jq -r '.name // empty' gh_release.json)
+          [ -n "$NAME" ] || NAME="$TAG"
+          PRERELEASE=$(jq -r '.isPrerelease // false' gh_release.json)
+
+          # 用 jq 组装 JSON：中文说明和换行不会被 curl -d 破坏
+          # PATCH 是整体更新，tag_name / name / target_commitish 必须一起带上
+          jq -n --arg tag "$TAG" --arg name "$NAME" \
+                --arg body "$(jq -r '.body // ""' gh_release.json)" \
+                --arg branch "$GITEE_BRANCH" \
+                --argjson pre "$PRERELEASE" \
+                '{tag_name:$tag, name:$name, body:$body,
+                  target_commitish:$branch, prerelease:$pre}' > payload.json
+
+          if [ -n "$RID" ]; then
+            curl -fsS -X PATCH "$API/$RID?access_token=$GITEE_TOKEN" \
+                 -H 'Content-Type: application/json' --data-binary @payload.json > /dev/null
+          else
+            # target_commitish 让 Gitee 在同名 tag 缺失时基于默认分支自动建 tag
+            RID=$(curl -fsS -X POST "$API?access_token=$GITEE_TOKEN" \
+                  -H 'Content-Type: application/json' --data-binary @payload.json | jq -r '.id')
+          fi
+
+          [ -n "$RID" ] && [ "$RID" != "null" ] || {
+            echo "::error::Gitee Release 创建/更新失败"; exit 1;
+          }
+          echo "id=$RID" >> "$GITHUB_OUTPUT"
+
+      - name: Upload lanchat.zip to Gitee Release (idempotent)
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          RID: ${{ steps.rel.outputs.id }}
+        run: |
+          URL="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RID}/attach_files"
+          EXISTS=$(curl -fsS --retry 3 --retry-delay 5 \
+                   "$URL?access_token=$GITEE_TOKEN" \
+                   | jq -r 'map(select((.name // .file_name // .filename // "") == "lanchat.zip")) | length')
+          if [ "$EXISTS" -gt 0 ] 2>/dev/null; then
+            echo "同名附件已存在，跳过上传（重跑安全）"
+          else
+            curl -fsS -X POST "$URL" \
+                 -F "access_token=$GITEE_TOKEN" \
+                 -F "file=@assets/lanchat.zip"
+          fi
+          echo "Gitee Release: https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${{ steps.meta.outputs.tag }}"
