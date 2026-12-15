@@ -40,7 +40,14 @@
 - `[paths]`：数据目录（聊天记录等）
 
 > [!IMPORTANT]
-> CS1.6 压缩包的 7z 直链在 `config.toml` 的 `[cs]` 段 `archive_url` 中配置。取消下载或出错时会自动删除下载残留。
+> CS1.6 压缩包的 7z 直链在 `config.toml` 的 `[cs]` 段 `archive_url` 中配置；留空时会自动调用 `huang1111_extract.py` 解析内置默认分享链接。下载时优先使用多线程分段下载（服务器不支持 Range 时自动回退单线程）。下载状态与进度会显示在主界面左下角提示区，取消下载或出错时会自动删除下载残留。
+
+#### 项目结构
+
+- `lanchat.py`：主界面（昵称设置、聊天窗口、工具箱与下载状态展示）
+- `lanchat_network.py`：P2P 网络通信与聊天记录异步读写
+- `lanchat_downloader.py`：后台链接解析、文件下载与自动解压
+- `huang1111_extract.py`：黄盘（huang1111）分享直链解析，含默认 CS1.6 链接
 
 ### 自行编译
 

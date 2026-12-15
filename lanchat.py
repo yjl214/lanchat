@@ -4,25 +4,22 @@
 LANChat v5 — 局域网聊天工具（纯 P2P，无独立服务端）
 
 v5 新增：
-- 左侧工具箱：一键启动 CS1.6（首次运行从网络下载并解压到程序同目录，下载途中可取消）
+- 左侧工具箱：一键启动 CS1.6（启动时后台解析默认链接并下载解压到程序同目录）
 - 左侧工具箱：一键关闭极域电子教室（taskkill /F /IM 进程名）
 """
-import json
-import locale
 import os
 import queue
-import shutil
 import socket
 import subprocess
 import sys
-import threading
 import time
 import tomllib
-import urllib.request
 import uuid
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
-from huang1111_extract import get_direct_link_auto, ExtractError
+from tkinter import messagebox, scrolledtext
+
+from lanchat_downloader import CSDownloader
+from lanchat_network import ChatNode, HistoryStore
 
 # ============================== 全局配置 ==============================
 # 用户可配置项统一由同目录的 config.toml 提供；这里只保留协议与平台相关的固定常量
@@ -60,7 +57,7 @@ max_history = 1000
 hint_max_lines = 8
 
 [cs]
-# 内置 CS1.6 安装包的 7z 直链（http/https）；留空表示未配置
+# 内置 CS1.6 安装包的 7z 直链（http/https）；留空时自动解析默认分享链接
 archive_url = ""
 # 下载的压缩包文件名
 archive_name = "CS1_6.7z"
@@ -94,8 +91,6 @@ try:
     MAX_HISTORY = int(_config["ui"]["max_history"])
     HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
     CS_ARCHIVE_URL = str(_config["cs"]["archive_url"])
-    if not CS_ARCHIVE_URL.startswith("http"):
-        CS_ARCHIVE_URL = get_direct_link_auto('https://pan.huang1111.cn/s/NBB4Lf1', 'nyh62d')
     CS_ARCHIVE_NAME = str(_config["cs"]["archive_name"])
     CS_DIR_NAME = str(_config["cs"]["dir_name"])
     CS_EXE_NAMES = tuple(str(name) for name in _config["cs"]["exe_names"])
@@ -115,602 +110,22 @@ except (OSError, ValueError, KeyError, TypeError) as _config_error:
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 os.makedirs(HISTORY_DIR, exist_ok=True)
 
-CS_DIR = os.path.join(BASE_DIR, CS_DIR_NAME)
-CS_ARCHIVE_PATH = os.path.join(BASE_DIR, CS_ARCHIVE_NAME)
-CS_STAGE_DIR = os.path.join(BASE_DIR, CS_DIR_NAME + ".part")
-
-
-class DownloadCancelled(Exception):
-    """用户取消了 CS1.6 的下载或解压"""
-
-
-def cs_exe_path():
-    """返回内置 CS1.6 启动程序的完整路径；未下载或缺失时返回 None"""
-    for name in CS_EXE_NAMES:
-        p = os.path.join(CS_DIR, name)
-        if os.path.isfile(p):
-            return p
-    return None
-
-
-def cs_ready():
-    return os.path.isfile(os.path.join(CS_DIR, CS_STAMP_NAME)) and \
-        cs_exe_path() is not None
-
-
-def _remove_path(path):
-    """删除文件或目录，忽略不存在和权限错误"""
-    if os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
-        return
-    try:
-        os.chmod(path, 0o666)          # 清掉只读，保证能删掉
-    except OSError:
-        pass
-    try:
-        os.remove(path)
-    except OSError:
-        pass
-
-
-def cleanup_cs_residue():
-    """删除下载的 7z 和解压中转目录等残留"""
-    _remove_path(CS_ARCHIVE_PATH)
-    _remove_path(CS_STAGE_DIR)
-
-
-def download_cs_archive(url, dest, progress=None, cancel=None):
-    """下载 7z 到 dest；progress(已下载字节数, 总字节数)，取消时抛 DownloadCancelled"""
-    req = urllib.request.Request(url, headers={"User-Agent": APP_MAGIC})
-    done = 0
-    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        # read1 有多少读多少，取消后能立刻响应，不必等满一个缓冲区
-        read = getattr(resp, "read1", resp.read)
-        while True:
-            if cancel is not None and cancel.is_set():
-                raise DownloadCancelled()
-            chunk = read(1 << 16)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress is not None:
-                progress(done, total)
-    if total and done < total:
-        raise OSError(f"下载不完整：只收到 {done}/{total} 字节")
-    return done
-
-
-def _extract_command(archive, stage):
-    """优先用 7z，没有则退回 Windows 自带的 tar（bsdtar 支持 7z 格式）"""
-    for name in ("7z.exe", "7za.exe", "7zr.exe", "7zz.exe"):
-        exe = shutil.which(name)
-        if exe:
-            return [exe, "x", archive, "-o" + stage, "-y", "-bso0", "-bsp0"]
-    tar = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                       "System32", "tar.exe")
-    if not os.path.isfile(tar):
-        tar = shutil.which("tar")
-    if tar:
-        return [tar, "-xf", archive, "-C", stage]
-    return None
-
-
-def _run_extractor(cmd, cancel=None):
-    """执行解压命令；取消时结束子进程并抛 DownloadCancelled"""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=_CREATE_NO_WINDOW)
-    while proc.poll() is None:
-        if cancel is not None and cancel.is_set():
-            proc.kill()
-            proc.communicate()
-            raise DownloadCancelled()
-        time.sleep(0.1)
-    _out, err = proc.communicate()
-    if proc.returncode != 0:
-        msg = err.decode(locale.getpreferredencoding(False), "replace").strip()
-        raise OSError("解压失败" + (f"：{msg[:300]}" if msg else "（解压工具返回错误）"))
-
-
-def _merge_tree(src, dst):
-    """把 src 下的内容移到 dst（同一磁盘），返回文件数"""
-    count = 0
-    os.makedirs(dst, exist_ok=True)
-    for name in os.listdir(src):
-        s = os.path.join(src, name)
-        d = os.path.join(dst, name)
-        if os.path.isdir(s):
-            count += _merge_tree(s, d)
-        else:
-            if os.path.exists(d):
-                try:
-                    os.chmod(d, 0o666)
-                except OSError:
-                    pass
-            os.replace(s, d)
-            count += 1
-    return count
-
-
-def extract_cs(archive, cancel=None):
-    """把下载好的 7z 解压到 CS_DIR，返回启动程序路径；取消或失败时清掉残留并抛异常"""
-    cmd = _extract_command(archive, CS_STAGE_DIR)
-    if cmd is None:
-        raise OSError("未找到可用的解压工具（需要 7z，或 Windows 自带的 tar）")
-
-    _remove_path(CS_STAGE_DIR)
-    os.makedirs(CS_STAGE_DIR, exist_ok=True)
-    created_dir = not os.path.isdir(CS_DIR)
-    try:
-        _run_extractor(cmd, cancel)
-        root_dir = CS_STAGE_DIR
-        # 压缩包里可能套了一层 CS1_6 目录，也可能直接是 cstrike/valve 等
-        for name in os.listdir(root_dir):
-            candidate = os.path.join(root_dir, name)
-            if os.path.isdir(candidate) and (
-                    name.lower() == CS_DIR_NAME.lower()
-                    or os.path.isdir(os.path.join(candidate, "cstrike"))):
-                root_dir = candidate
-                break
-        count = _merge_tree(root_dir, CS_DIR)
-        if cs_exe_path() is None:
-            raise OSError("压缩包里没有找到 CS 启动程序（" +
-                          " / ".join(CS_EXE_NAMES) + "）")
-        # 全部解压成功后才写标记，之后启动不再重复下载
-        with open(os.path.join(CS_DIR, CS_STAMP_NAME), "w", encoding="utf-8") as f:
-            f.write(f"{APP_MAGIC}\n{count}\n")
-    except BaseException:
-        cleanup_cs_residue()
-        if created_dir:
-            _remove_path(CS_DIR)
-        raise
-    _remove_path(CS_STAGE_DIR)
-    return cs_exe_path()
-
-
-# ============================== 网络层 ==============================
-class ChatNode:
-    def __init__(self, nick, event_queue):
-        self.uid = uuid.uuid4().hex[:10]
-        self.base_nick = nick
-        self.nick = nick
-        self.nick_fixed = False
-        self.q = event_queue
-        self.running = True
-
-        self.peers = {}
-        self.peers_lock = threading.Lock()
-
-        self.out_conns = {}
-        self.in_conns = {}
-        self.conns_lock = threading.Lock()
-        self.tcp_port = 0
-        self.udp_sock = None
-        self.tcp_sock = None
-        self.broadcast_targets = []
-        self.local_ip = "127.0.0.1"
-        self._last_sig = None
-
-        self._seen_group = {}
-        self._seen_group_lock = threading.Lock()
-        self._seen_group_ttl = 120.0
-        self._seen_group_max = 2000
-
-        self._compute_broadcast_targets()
-
-    def start(self):
-        if not self._start_tcp():
-            self.q.put(("notice", "TCP 监听启动失败，将无法接收私聊"))
-        self._start_udp()
-        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
-        threading.Thread(target=self._cleanup_loop, daemon=True).start()
-
-    def stop(self):
-        if not self.running:
-            return
-        self.running = False
-        try:
-            self._broadcast_udp({"magic": APP_MAGIC, "type": "bye",
-                                 "uid": self.uid, "timestamp": time.time()})
-        except Exception:
-            pass
-        for s in (self.udp_sock, self.tcp_sock):
-            try:
-                if s:
-                    s.close()
-            except OSError:
-                pass
-        with self.conns_lock:
-            for s in list(self.out_conns.values()) + list(self.in_conns.values()):
-                try:
-                    s.close()
-                except OSError:
-                    pass
-            self.out_conns.clear()
-            self.in_conns.clear()
-
-    def _compute_broadcast_targets(self):
-        ips = set()
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(0.5)
-            s.connect(("8.8.8.8", 80))
-            ips.add(s.getsockname()[0])
-            s.close()
-        except OSError:
-            pass
-        try:
-            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
-                ips.add(ip)
-        except OSError:
-            pass
-        ips = {ip for ip in ips if not ip.startswith("127.")}
-        if ips:
-            self.local_ip = sorted(ips)[0]
-        targets = {"255.255.255.255"}
-        for ip in ips:
-            p = ip.split(".")
-            if len(p) == 4:
-                targets.add(".".join(p[:3]) + ".255")
-                targets.add(".".join(p[:2]) + ".255.255")
-        self.broadcast_targets = sorted(targets)
-
-    def _start_tcp(self):
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("", 0))
-            s.listen(64)
-            self.tcp_sock = s
-            self.tcp_port = s.getsockname()[1]
-            threading.Thread(target=self._accept_loop, args=(s,), daemon=True).start()
-            return True
-        except OSError:
-            return False
-
-    def _accept_loop(self, srv):
-        while self.running:
-            try:
-                conn, addr = srv.accept()
-            except OSError:
-                break
-            threading.Thread(target=self._conn_reader,
-                             args=(conn, addr), daemon=True).start()
-
-    def _conn_reader(self, conn, addr):
-        buf = b""
-        try:
-            while self.running:
-                try:
-                    chunk = conn.recv(8192)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        msg = json.loads(line.decode("utf-8"))
-                    except Exception:
-                        continue
-                    try:
-                        self._handle_tcp_message(msg, conn, addr)
-                    except Exception:
-                        pass
-        finally:
-            self._drop_conn(conn)
-
-    def _drop_conn(self, conn):
-        with self.conns_lock:
-            for d in (self.out_conns, self.in_conns):
-                for k in [k for k, v in d.items() if v is conn]:
-                    del d[k]
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-    def _send_line(self, sock, obj):
-        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        sock.sendall(data)
-
-    def _handle_tcp_message(self, msg, conn, addr):
-        mtype = msg.get("type")
-        sender = msg.get("from")
-        if sender and sender != self.uid:
-            with self.conns_lock:
-                self.in_conns[sender] = conn
-            need_pub = False
-            with self.peers_lock:
-                now = time.time()
-                if sender in self.peers:
-                    p = self.peers[sender]
-                    was_online = p.get("online", False)
-                    p["last_seen"] = now
-                    p["online"] = True
-                    if isinstance(msg.get("from_port"), int):
-                        p["tcp_port"] = msg["from_port"]
-                        p["ip"] = msg.get("from_ip") or addr[0]
-                        if msg.get("from_nick"):
-                            p["nick"] = str(msg["from_nick"])[:32]
-                    need_pub = not was_online
-                elif isinstance(msg.get("from_port"), int):
-                    self.peers[sender] = {
-                        "nick": str(msg.get("from_nick") or "未知")[:32],
-                        "ip": msg.get("from_ip") or addr[0],
-                        "tcp_port": msg["from_port"],
-                        "last_seen": now,
-                        "online": True,
-                    }
-                    need_pub = True
-            if need_pub:
-                self._publish_peers()
-
-        if mtype == "private_msg":
-            self.q.put(("private", msg))
-            ack = {"type": "ack", "from": self.uid, "to": sender,
-                   "messageId": msg.get("messageId"), "timestamp": time.time()}
-            try:
-                self._send_line(conn, ack)
-            except OSError:
-                pass
-        elif mtype == "ack":
-            self.q.put(("ack", msg))
-
-    def _connect_to(self, uid, ip, port):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(3.0)
-        try:
-            s.connect((ip, port))
-        except OSError:
-            s.close()
-            raise
-        s.settimeout(None)
-        with self.conns_lock:
-            old = self.out_conns.get(uid)
-            self.out_conns[uid] = s
-        if old and old is not s:
-            try:
-                old.close()
-            except OSError:
-                pass
-        threading.Thread(target=self._conn_reader, args=(s, (ip, port)), daemon=True).start()
-        return s
-
-    def _get_send_socket(self, uid, peer=None):
-        with self.conns_lock:
-            s = self.out_conns.get(uid)
-            if s:
-                return s
-            s = self.in_conns.get(uid)
-            if s:
-                return s
-        if peer is None:
-            with self.peers_lock:
-                peer = self.peers.get(uid)
-        if not peer:
-            return None
-        try:
-            return self._connect_to(uid, peer["ip"], peer["tcp_port"])
-        except OSError:
-            return None
-
-    def _start_udp(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        try:
-            s.bind(("", DISCOVERY_PORT))
-        except OSError:
-            try:
-                s.bind(("", 0))
-            except OSError:
-                s.close()
-                self.q.put(("notice", "UDP 端口绑定失败，无法进行局域网发现"))
-                return
-        s.settimeout(1.0)
-        self.udp_sock = s
-        threading.Thread(target=self._udp_loop, daemon=True).start()
-
-    def _udp_loop(self):
-        while self.running:
-            sock = self.udp_sock
-            if sock is None:
-                break
-            try:
-                data, addr = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                msg = json.loads(data.decode("utf-8"))
-            except Exception:
-                continue
-            if msg.get("magic") != APP_MAGIC:
-                continue
-            self._handle_udp(msg, addr)
-
-    def _handle_udp(self, msg, addr):
-        mtype = msg.get("type")
-        if mtype == "hello":
-            self._handle_hello(msg, addr)
-        elif mtype == "bye":
-            uid = msg.get("uid")
-            if uid and uid != self.uid:
-                changed = False
-                with self.peers_lock:
-                    if uid in self.peers and self.peers[uid]["online"]:
-                        self.peers[uid]["online"] = False
-                        changed = True
-                if changed:
-                    self._publish_peers()
-        elif mtype == "group_msg":
-            if msg.get("from") == self.uid:
-                return
-            mid = msg.get("messageId")
-            if mid:
-                now = time.time()
-                with self._seen_group_lock:
-                    if len(self._seen_group) > self._seen_group_max // 2:
-                        expired = [k for k, v in self._seen_group.items()
-                                   if now - v > self._seen_group_ttl]
-                        for k in expired:
-                            del self._seen_group[k]
-                    if mid in self._seen_group:
-                        return
-                    self._seen_group[mid] = now
-                    if len(self._seen_group) > self._seen_group_max:
-                        oldest = min(self._seen_group.items(), key=lambda x: x[1])[0]
-                        del self._seen_group[oldest]
-            self.q.put(("group", msg))
-
-    def _handle_hello(self, msg, addr):
-        uid = msg.get("uid")
-        port = msg.get("tcp_port")
-        if not uid or uid == self.uid or not isinstance(port, int) or port <= 0:
-            return
-        nick = str(msg.get("nick") or "未知")[:32]
-
-        with self.peers_lock:
-            now = time.time()
-            if uid in self.peers:
-                self.peers[uid].update({
-                    "nick": nick, "ip": addr[0], "tcp_port": port,
-                    "last_seen": now, "online": True,
-                })
-            else:
-                old_uid = None
-                for ouid, p in self.peers.items():
-                    if p["nick"] == nick and not p["online"]:
-                        old_uid = ouid
-                        break
-                if old_uid:
-                    self.peers.pop(old_uid, None)
-                self.peers[uid] = {
-                    "nick": nick, "ip": addr[0], "tcp_port": port,
-                    "last_seen": now, "online": True,
-                }
-
-        self._check_nick_conflict(uid, nick)
-        self._publish_peers()
-
-    def _check_nick_conflict(self, peer_uid, peer_nick):
-        if self.nick_fixed or peer_nick != self.nick:
-            return
-        if self.uid < peer_uid:
-            return
-        self.nick = f"{self.base_nick}({self.uid[:4]})"
-        self.nick_fixed = True
-        self.q.put(("self_nick", self.nick))
-        self.q.put(("notice", f"检测到重名，你的昵称已自动改为「{self.nick}」"))
-        self._send_hello()
-
-    def _publish_peers(self):
-        with self.peers_lock:
-            snap = {u: dict(p) for u, p in self.peers.items()}
-        sig = tuple(sorted(
-            (u, p["nick"], p["ip"], p["tcp_port"], p.get("online", False))
-            for u, p in snap.items()))
-        if sig != self._last_sig:
-            self._last_sig = sig
-            self.q.put(("peers", snap))
-
-    def _send_hello(self):
-        self._broadcast_udp({
-            "magic": APP_MAGIC, "type": "hello",
-            "uid": self.uid, "nick": self.nick,
-            "tcp_port": self.tcp_port, "timestamp": time.time(),
-        })
-
-    def _broadcast_udp(self, obj):
-        if not self.udp_sock:
-            return
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        for tgt in self.broadcast_targets:
-            try:
-                self.udp_sock.sendto(data, (tgt, DISCOVERY_PORT))
-            except OSError:
-                pass
-
-    def _heartbeat_loop(self):
-        for _ in range(3):
-            if not self.running:
-                return
-            self._send_hello()
-            time.sleep(0.4)
-        last = time.time()
-        while self.running:
-            time.sleep(0.5)
-            if time.time() - last >= HEARTBEAT_INTERVAL:
-                self._send_hello()
-                last = time.time()
-
-    def _cleanup_loop(self):
-        while self.running:
-            time.sleep(1.0)
-            now = time.time()
-            changed = False
-            with self.peers_lock:
-                for p in self.peers.values():
-                    if p["online"] and now - p["last_seen"] > PEER_TIMEOUT:
-                        p["online"] = False
-                        changed = True
-            if changed:
-                self._publish_peers()
-
-    def send_private(self, peer_uid, content, message_id):
-        with self.peers_lock:
-            peer = self.peers.get(peer_uid)
-            if not peer:
-                return False, "对方不在线"
-            if not peer.get("online"):
-                return False, "对方已离线"
-            peer_snap = dict(peer)
-        msg = {
-            "type": "private_msg",
-            "from": self.uid, "from_nick": self.nick,
-            "from_ip": self.local_ip, "from_port": self.tcp_port,
-            "to": peer_uid, "content": content,
-            "timestamp": time.time(), "messageId": message_id,
-        }
-        for attempt in (1, 2):
-            sock = self._get_send_socket(peer_uid, peer_snap)
-            if sock is None:
-                return False, "无法连接到对方（可能被防火墙拦截）"
-            try:
-                self._send_line(sock, msg)
-                return True, None
-            except OSError:
-                self._drop_conn(sock)
-                if attempt == 2:
-                    return False, "消息发送失败"
-        return False, "消息发送失败"
-
-    def send_group(self, content):
-        if len(content.encode("utf-8")) > 3000:
-            content = content[:1000] + "…（消息过长已截断）"
-        self._broadcast_udp({
-            "magic": APP_MAGIC, "type": "group_msg",
-            "from": self.uid, "from_nick": self.nick,
-            "content": content, "timestamp": time.time(),
-            "messageId": uuid.uuid4().hex,
-        })
-
 
 # ============================== 界面层 ==============================
 class ChatApp:
-    def __init__(self, root, nick):
+    def __init__(self, root, nick, downloader):
         self.root = root
         self.q = queue.Queue()
-        self.node = ChatNode(nick, self.q)
+        self.downloader = downloader
+        self.store = HistoryStore(HISTORY_DIR, MAX_HISTORY, self.q)
+        self.node = ChatNode(
+            nick, self.q,
+            discovery_port=DISCOVERY_PORT,
+            heartbeat_interval=HEARTBEAT_INTERVAL,
+            peer_timeout=PEER_TIMEOUT,
+            magic=APP_MAGIC,
+        )
         self.current_conv = GROUP_CONV
-        self.histories = {}
         self.pending = {}
         self.peers = {}
 
@@ -719,13 +134,23 @@ class ChatApp:
         self._conv_labels = {}
         self._topmost_after_id = None
 
+        self._notice_text = ""
+        self._discovery_hint = ""
+        self._download_hint = ""
+        self._cs_status_key = None
+        self._cs_last_state = "idle"
+        self._closing = False
+
         self._build_ui()
+        self._init_cs_status()
         self.node.start()
+        self.store.load_async(GROUP_CONV)
         self.root.title(f"局域网聊天 — {self.node.nick}")
         self.root.after(80, self._poll_events)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(12000, self._check_discovery_hint)
         self.root.after(200, self._watch_focus_for_topmost)
+        self.root.after(150, self._poll_cs_status)
 
     # ============================ UI 构建 ============================
     def _build_ui(self):
@@ -762,6 +187,11 @@ class ChatApp:
                                       font=(FONT, 8), bg="#ededed", fg="#888",
                                       wraplength=214, justify="left")
         self.cs_path_label.pack(fill="x", pady=(0, 4))
+
+        self.cs_download_btn = tk.Button(
+            toolbox, text="取消下载", command=self._cancel_cs_download,
+            font=(FONT, 9), bg="#e5e5e5", fg="#333",
+            activebackground="#d5d5d5", relief="flat", cursor="hand2", pady=2)
 
         self.kill_btn = tk.Button(toolbox, text="关闭极域", command=self._kill_studentmain,
                                   font=(FONT, 10, "bold"), bg="#e94b3c", fg="white",
@@ -835,20 +265,150 @@ class ChatApp:
 
     # ============================ 工具箱功能 ============================
     def _cs_path_hint(self):
-        p = cs_exe_path()
+        p = self.downloader.exe_path()
         if p:
             return "内置 CS1.6：" + os.path.basename(p)
-        return "内置 CS1.6 未下载（重启程序会自动下载）"
+        st = self.downloader.get_status()
+        state = st.get("state")
+        if st.get("active") or state in CSDownloader.ACTIVE_STATES:
+            if state == "downloading":
+                return "内置 CS1.6 下载中：" + self._format_progress(st)
+            if state == "extracting":
+                return "内置 CS1.6 正在解压…"
+            return "内置 CS1.6 正在获取下载链接…"
+        if state == "failed":
+            return "内置 CS1.6 下载失败（可点击「重试下载」）"
+        if state == "cancelled":
+            return "内置 CS1.6 下载已取消（可点击「重试下载」）"
+        return "内置 CS1.6 未下载"
+
+    @staticmethod
+    def _format_progress(st):
+        done = st.get("done") or 0
+        total = st.get("total") or 0
+        if total:
+            percent = st.get("percent")
+            if percent is None:
+                percent = min(100.0, done * 100.0 / total)
+            return (f"{percent:.0f}%（{done / (1 << 20):.1f}/"
+                    f"{total / (1 << 20):.1f} MB）")
+        if done:
+            return f"已下载 {done / (1 << 20):.1f} MB"
+        return "正在连接…"
+
+    @staticmethod
+    def _short_error(text, limit=180):
+        text = " ".join(str(text or "未知错误").split())
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    def _describe_download_hint(self, st):
+        state = st.get("state")
+        if state == "downloading":
+            return "⏳ 内置 CS1.6 下载中：" + self._format_progress(st)
+        if state == "resolving" or (st.get("active") and state == "idle"):
+            return "⏳ 内置 CS1.6：正在获取下载链接…"
+        if state == "extracting":
+            return "⏳ 内置 CS1.6：下载完成，正在解压…"
+        if state == "failed":
+            return "⚠ 内置 CS1.6 下载失败：" + self._short_error(st.get("error"))
+        if state == "cancelled":
+            return "⚠ 内置 CS1.6 下载已取消"
+        return ""
+
+    def _init_cs_status(self):
+        st = self.downloader.get_status()
+        if st.get("state") == "idle":
+            self.downloader.start()
+            st = self.downloader.get_status()
+        self._cs_last_state = st.get("state")
+        self._apply_cs_status(st, initial=True)
+
+    def _poll_cs_status(self):
+        if self._closing:
+            return
+        try:
+            st = self.downloader.get_status()
+            self._apply_cs_status(st)
+        except tk.TclError:
+            return
+        if not self._closing:
+            try:
+                self.root.after(150, self._poll_cs_status)
+            except tk.TclError:
+                pass
+
+    def _apply_cs_status(self, st, initial=False):
+        state = st.get("state")
+        key = (state, st.get("active"), st.get("done") // 4096,
+               st.get("total") // 4096, st.get("percent"), st.get("error"))
+        if key == self._cs_status_key and not initial:
+            return
+        prev_state = self._cs_last_state
+        self._cs_status_key = key
+        self._cs_last_state = state
+
+        try:
+            self.cs_path_label.configure(text=self._cs_path_hint())
+            active = bool(st.get("active") or state in CSDownloader.ACTIVE_STATES)
+            btn = self.cs_download_btn
+            if active:
+                btn.configure(text="取消下载", command=self._cancel_cs_download)
+                if not btn.winfo_manager():
+                    btn.pack(fill="x", pady=(0, 4), before=self.kill_btn)
+            elif state in ("failed", "cancelled"):
+                btn.configure(text="重试下载", command=self._retry_cs_download)
+                if not btn.winfo_manager():
+                    btn.pack(fill="x", pady=(0, 4), before=self.kill_btn)
+            elif btn.winfo_manager():
+                btn.pack_forget()
+        except (tk.TclError, AttributeError):
+            pass
+
+        hint = self._describe_download_hint(st)
+        self._set_download_hint(hint)
+
+        if not initial and prev_state != "done" and state == "done":
+            self._show_notice("✅ 内置 CS1.6 下载完成，可以启动了")
+
+    def _set_download_hint(self, text):
+        if text == self._download_hint:
+            return
+        self._download_hint = text
+        self._refresh_hint()
+
+    def _cancel_cs_download(self):
+        if self.downloader.is_active():
+            self.downloader.cancel()
+
+    def _retry_cs_download(self):
+        if self.downloader.is_active():
+            return
+        self.downloader.start()
+        self._show_notice("⏳ 已重新开始后台下载内置 CS1.6…")
 
     def _launch_cs(self):
         if sys.platform != "win32":
             messagebox.showinfo("提示", "该功能仅支持 Windows", parent=self.root)
             return
-        path = cs_exe_path()
+        path = self.downloader.exe_path()
         if not path:
-            messagebox.showerror("启动 CS 失败",
-                                 "未找到内置 CS1.6 文件，请重新运行程序以下载。",
-                                 parent=self.root)
+            st = self.downloader.get_status()
+            state = st.get("state")
+            if st.get("active") or state in CSDownloader.ACTIVE_STATES:
+                detail = self._format_progress(st) if state == "downloading" \
+                    else ("正在解压" if state == "extracting" else "正在获取下载链接")
+                messagebox.showinfo(
+                    "请稍候",
+                    f"内置 CS1.6 正在后台处理中（{detail}），完成后即可启动。",
+                    parent=self.root)
+                return
+            if state == "failed":
+                messagebox.showerror(
+                    "启动 CS 失败",
+                    "内置 CS1.6 下载失败：\n" + self._short_error(st.get("error"), 500),
+                    parent=self.root)
+                return
+            self._retry_cs_download()
             return
         try:
             exe_name = os.path.basename(path).lower()
@@ -966,43 +526,13 @@ class ChatApp:
                 self.title_label.configure(text=conv_id + "（离线）")
         self._refresh_user_list()
         self._render_all()
+        self.store.load_async(conv_id)
         self.input_box.focus_set()
 
     # ============================ 历史记录 ============================
-    def _conv_file(self, conv_id):
-        safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in conv_id)
-        return os.path.join(HISTORY_DIR, safe + ".json")
-
-    def load_history(self, conv_id):
-        if conv_id in self.histories:
-            return self.histories[conv_id]
-        data = []
-        try:
-            with open(self._conv_file(conv_id), "r", encoding="utf-8") as f:
-                obj = json.load(f)
-            if isinstance(obj, list):
-                data = obj
-        except (OSError, ValueError):
-            data = []
-        self.histories[conv_id] = data
-        return data
-
-    def save_history(self, conv_id):
-        data = self.histories.get(conv_id, [])[-MAX_HISTORY:]
-        self.histories[conv_id] = data
-        try:
-            with open(self._conv_file(conv_id), "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-        except OSError:
-            pass
-
     def add_message(self, conv_id, rec):
-        hist = self.load_history(conv_id)
-        hist.append(rec)
-        if len(hist) > MAX_HISTORY:
-            del hist[:len(hist) - MAX_HISTORY]
-        self.save_history(conv_id)
-        if conv_id == self.current_conv:
+        was_loaded = self.store.append(conv_id, rec)
+        if conv_id == self.current_conv and was_loaded:
             self._render_rec(rec)
             self.chat_area.see("end")
 
@@ -1031,15 +561,12 @@ class ChatApp:
         self.chat_area.configure(state="normal")
         self.chat_area.delete("1.0", "end")
         self.chat_area.configure(state="disabled")
-        for rec in self.load_history(self.current_conv):
+        for rec in self.store.records(self.current_conv):
             self._render_rec(rec)
         self.chat_area.see("end")
 
     def _set_status(self, mid, status_text, conv_id):
-        for rec in self.histories.get(conv_id, []):
-            if rec.get("mid") == mid:
-                rec["status"] = status_text
-        self.save_history(conv_id)
+        self.store.update_status(conv_id, mid, status_text)
         if conv_id != self.current_conv:
             return
         r = self.chat_area.tag_ranges(f"st_{mid}")
@@ -1095,14 +622,12 @@ class ChatApp:
                "ts": time.time(), "mid": mid, "status": "⏳ 发送中"}
         self.pending[mid] = conv
         self.add_message(conv, rec)
-        ok, err = self.node.send_private(uid, text, mid)
-        if ok:
-            return
-        self.pending.pop(mid, None)
-        self._set_status(mid, "✗ " + (err or "发送失败"), conv)
+        self.node.send_private_async(uid, text, mid)
 
     # ============================ 事件轮询 ============================
     def _poll_events(self):
+        if self._closing:
+            return
         try:
             while True:
                 ev, payload = self.q.get_nowait()
@@ -1114,6 +639,11 @@ class ChatApp:
                     self._on_group(payload)
                 elif ev == "ack":
                     self._on_ack(payload)
+                elif ev == "send_result":
+                    self._on_send_result(payload)
+                elif ev == "history":
+                    if payload == self.current_conv:
+                        self._render_all()
                 elif ev == "self_nick":
                     self.my_label.configure(text=f"我：{payload}")
                     self.root.title(f"局域网聊天 — {payload}")
@@ -1121,7 +651,11 @@ class ChatApp:
                     self._show_notice(payload)
         except queue.Empty:
             pass
-        self.root.after(80, self._poll_events)
+        if not self._closing:
+            try:
+                self.root.after(80, self._poll_events)
+            except tk.TclError:
+                pass
 
     def _on_peers(self, snapshot):
         self.peers = snapshot
@@ -1139,7 +673,9 @@ class ChatApp:
             else:
                 self.title_label.configure(text=self.current_conv + "（离线）")
         if snapshot:
-            self._set_hint("")
+            self._discovery_hint = ""
+            self._notice_text = ""
+            self._refresh_hint()
 
     def _on_private(self, msg):
         nick = str(msg.get("from_nick") or "未知")[:32]
@@ -1188,8 +724,23 @@ class ChatApp:
             return
         self._set_status(mid, "✓ 已送达", conv)
 
+    def _on_send_result(self, result):
+        mid = result.get("messageId")
+        conv = self.pending.pop(mid, None)
+        if not conv:
+            return
+        if result.get("ok"):
+            return
+        self._set_status(mid, "✗ " + (result.get("error") or "发送失败"), conv)
+
     def _show_notice(self, text):
-        self._set_hint(text)
+        self._notice_text = text
+        self._refresh_hint()
+
+    def _refresh_hint(self):
+        parts = [p for p in (self._download_hint, self._discovery_hint,
+                             self._notice_text) if p]
+        self._set_hint("\n".join(parts))
 
     def _set_hint(self, text):
         """设置左下提示：超过 HINT_MAX_LINES 行时封顶，避免挤压用户列表或越出窗口底部"""
@@ -1208,11 +759,12 @@ class ChatApp:
 
     def _check_discovery_hint(self):
         if not self.peers:
-            self._set_hint("未发现其他用户。\n"
-                           "请检查：\n"
-                           "1. 是否与对方在同一局域网\n"
-                           "2. Windows 防火墙是否允许本程序通信\n"
-                           "3. 是否有多台机器在同一网段")
+            self._discovery_hint = ("未发现其他用户。\n"
+                                    "请检查：\n"
+                                    "1. 是否与对方在同一局域网\n"
+                                    "2. Windows 防火墙是否允许本程序通信\n"
+                                    "3. 是否有多台机器在同一网段")
+            self._refresh_hint()
 
     # ============================ 焦点 / 置顶 / 闪烁 ============================
     def _get_hwnd(self):
@@ -1381,8 +933,12 @@ class ChatApp:
             pass
 
     def _on_close(self):
+        self._closing = True
         try:
+            if self.downloader.is_active():
+                self.downloader.cancel()
             self.node.stop()
+            self.store.close()
         finally:
             self.root.destroy()
 
@@ -1448,162 +1004,6 @@ def ask_nickname_in_root(root):
     return state["nick"]
 
 
-def prepare_bundled_cs(root):
-    """启动时确保内置 CS1.6 就绪：首次运行下载 7z 并解压，下载途中可取消"""
-    path = cs_exe_path()
-    if cs_ready() or path:
-        return path
-    if not CS_ARCHIVE_URL:
-        try:
-            messagebox.showerror(
-                "未配置 CS1.6 下载链接",
-                "请在 config.toml 的 [cs] 段填写 archive_url（7z 直链）后重新运行。",
-                parent=root)
-        except tk.TclError:
-            pass
-        return None
-
-    cancel = threading.Event()
-    events = queue.Queue()
-    state = {"path": None}
-    label = detail = bar = cancel_btn = None
-
-    def on_cancel():
-        if cancel.is_set():
-            return
-        cancel.set()
-        if cancel_btn is not None:
-            try:
-                cancel_btn.configure(state="disabled", text="正在取消…")
-            except tk.TclError:
-                pass
-        if detail is not None:
-            try:
-                detail.configure(text="正在取消并清理残留文件…")
-            except tk.TclError:
-                pass
-
-    last_update = [0.0]
-
-    def on_progress(done, total):
-        now = time.monotonic()
-        if now - last_update[0] < 0.1 and (not total or done < total):
-            return
-        last_update[0] = now
-        events.put(("progress", done, total))
-
-    def worker():
-        try:
-            download_cs_archive(CS_ARCHIVE_URL, CS_ARCHIVE_PATH, on_progress, cancel)
-            events.put(("status", "下载完成，正在解压 CS1.6…"))
-            path = extract_cs(CS_ARCHIVE_PATH, cancel)
-            _remove_path(CS_ARCHIVE_PATH)
-            events.put(("done", path))
-        except DownloadCancelled:
-            cleanup_cs_residue()
-            events.put(("cancelled", None))
-        except Exception as e:
-            cleanup_cs_residue()
-            events.put(("error", str(e)))
-
-    done_var = tk.BooleanVar(master=root, value=False)
-
-    def finish(kind, payload):
-        if kind == "done":
-            state["path"] = payload
-        elif kind == "error":
-            try:
-                messagebox.showerror(
-                    "下载 CS1.6 失败",
-                    f"{payload}\n\n请检查网络、下载链接和程序目录的写入权限后重新运行。",
-                    parent=root)
-            except tk.TclError:
-                pass
-        try:
-            for w in root.winfo_children():
-                w.destroy()
-        except tk.TclError:
-            pass
-        done_var.set(True)
-
-    def poll():
-        try:
-            while True:
-                ev = events.get_nowait()
-                kind = ev[0]
-                if kind == "progress":
-                    done, total = ev[1], ev[2]
-                    if label is not None and bar is not None and detail is not None:
-                        mb = done / (1 << 20)
-                        if total:
-                            percent = min(100.0, done * 100.0 / total)
-                            label.configure(text=f"正在下载 CS1.6：{percent:.0f}%")
-                            detail.configure(
-                                text=f"{mb:.1f} MB / {total / (1 << 20):.1f} MB")
-                            bar.stop()
-                            bar.configure(mode="determinate", maximum=100, value=percent)
-                        else:
-                            label.configure(text="正在下载内置 CS1.6…")
-                            detail.configure(text=f"已下载 {mb:.1f} MB")
-                            if str(bar.cget("mode")) != "indeterminate":
-                                bar.configure(mode="indeterminate")
-                                bar.start(12)
-                elif kind == "status":
-                    if label is not None and bar is not None:
-                        label.configure(text=ev[1])
-                        if str(bar.cget("mode")) != "indeterminate":
-                            bar.configure(mode="indeterminate")
-                            bar.start(12)
-                else:
-                    if bar is not None:
-                        bar.stop()
-                    finish(kind, ev[1])
-                    return
-        except queue.Empty:
-            pass
-        except tk.TclError:
-            return
-        if not done_var.get():
-            try:
-                root.after(100, poll)
-            except tk.TclError:
-                pass
-
-    try:
-        for w in root.winfo_children():
-            w.destroy()
-        root.title("局域网聊天工具")
-        root.geometry("480x240")
-        root.resizable(False, False)
-        root.configure(bg="#f7f7f7")
-        label = tk.Label(root, text="首次运行，正在下载内置 CS1.6…",
-                         font=(FONT, 12), bg="#f7f7f7", fg="#222")
-        label.pack(pady=(30, 6))
-        detail = tk.Label(root, text="正在连接下载服务器…", font=(FONT, 9),
-                          bg="#f7f7f7", fg="#666")
-        detail.pack()
-        bar = ttk.Progressbar(root, length=400, mode="determinate", maximum=100)
-        bar.pack(pady=12)
-        cancel_btn = tk.Button(root, text="取消", width=10, font=(FONT, 10),
-                               bg="#e5e5e5", fg="#333", activebackground="#d5d5d5",
-                               relief="flat", cursor="hand2", command=on_cancel)
-        cancel_btn.pack()
-        root.protocol("WM_DELETE_WINDOW", on_cancel)
-        root.deiconify()
-        root.lift()
-        root.update()
-    except tk.TclError:
-        label = detail = bar = cancel_btn = None
-
-    threading.Thread(target=worker, daemon=True).start()
-    root.after(100, poll)
-    try:
-        root.wait_variable(done_var)
-    except tk.TclError:
-        cancel.set()
-    return state["path"]
-
-
 def main():
     if sys.platform == "win32":
         try:
@@ -1625,11 +1025,22 @@ def main():
             print(f"Tk 初始化失败：{e}")
         return
 
-    cs_path = prepare_bundled_cs(root)
+    downloader = CSDownloader(
+        BASE_DIR,
+        archive_url=CS_ARCHIVE_URL,
+        archive_name=CS_ARCHIVE_NAME,
+        dir_name=CS_DIR_NAME,
+        exe_names=CS_EXE_NAMES,
+        stamp_name=CS_STAMP_NAME,
+        magic=APP_MAGIC,
+    )
+    # 与昵称设置窗口同时进行：解析默认链接（仅在未配置直链时）、下载并解压
+    downloader.start()
 
     try:
         nick = ask_nickname_in_root(root)
         if not nick:
+            downloader.cancel()
             root.destroy()
             return
 
@@ -1638,13 +1049,12 @@ def main():
         root.resizable(True, True)
         root.protocol("WM_DELETE_WINDOW", root.destroy)
 
-        app = ChatApp(root, nick)
-        if cs_path is None:
-            app._show_notice("⚠ 内置 CS1.6 未就绪，无法启动 CS（重启程序会重新下载）")
+        app = ChatApp(root, nick, downloader)
         root.deiconify()
         root.lift()
         root.mainloop()
     except Exception:
+        downloader.cancel()
         import traceback
         tb = traceback.format_exc()
         try:
