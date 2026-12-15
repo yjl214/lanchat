@@ -30,7 +30,7 @@ huang1111 网盘（Cloudreve V3 系）单文件分享直链解析库
 三条引擎，按"能否开浏览器"选：
     get_direct_link         纯 requests（最轻，遇 41709 抛 VerificationRequiredError）
     get_direct_link_browser Playwright 驱动真实 Chromium：让站点自己的前端跑完
-                           PoW 验证，自动填提取码、点下载、拦截响应取直链
+                           PoW 验证，自动填提取码、关闭快传浮窗、点下载、拦截响应取直链
     get_direct_link_auto    先 requests，遇 41709 自动回退到 browser 引擎
 
 仅用于你有权访问、且已合法获得提取码的分享；不做提取码爆破。浏览器引擎复用
@@ -55,10 +55,14 @@ except ImportError as _e:  # 库场景下不 sys.exit，转成可捕获的导入
 
 __all__ = [
     "get_direct_link", "get_direct_link_browser", "get_direct_link_auto",
+    "get_default_direct_link", "DEFAULT_SHARE_URL", "DEFAULT_SHARE_PASSWORD",
     "ExtractError", "VerificationRequiredError",
 ]
 
 DEFAULT_BASE = "https://pan.huang1111.cn"
+# LANChat 内置 CS1.6 的默认分享链接（config.toml 未配置 archive_url 时使用）
+DEFAULT_SHARE_URL = "https://pan.huang1111.cn/s/NBB4Lf1"
+DEFAULT_SHARE_PASSWORD = "nyh62d"
 _API = "/api/v3/share"
 _CODE_NEW_VERIFICATION = 41709
 _UA = (
@@ -254,6 +258,8 @@ _DOWNLOAD_TEXTS = (
     "开始下载", "点此下载", "直接下载", "继续下载",
     "Download", "Get file", "Download file", "Save to",
 )
+# 右下角「有文件想发给别人？」文件快传浮窗的关闭按钮（DevTools Copy full XPath）
+_QUICK_SHARE_CLOSE_XPATH = "/html/body/div[1]/div/div[2]/div/div/button"
 _DOWNLOAD_SELECTORS = (
     '[aria-label*="下载"]', '[aria-label*="Download" i]',
     '[title*="下载"]', '[title*="Download" i]',
@@ -458,6 +464,43 @@ def _locator_from_click_by(frame: Any, by: Any) -> Any:
         return loc
 
 
+def _close_quick_share_popup(page: Any) -> bool:
+    """关闭右下角「文件快传」浮窗，避免遮挡下载按钮。返回是否点到关闭按钮。"""
+    selector = "xpath=" + _QUICK_SHARE_CLOSE_XPATH
+    for frame in _all_frames(page):
+        try:
+            loc = frame.locator(selector)
+            if not loc.count():
+                continue
+            btn = loc.first
+            if not btn.is_visible():
+                continue
+            clicked = False
+            try:
+                btn.click(timeout=1500)
+                clicked = True
+            except Exception:
+                try:
+                    btn.click(timeout=1000, force=True)
+                    clicked = True
+                except Exception:
+                    try:
+                        btn.evaluate("el => el.click()")
+                        clicked = True
+                    except Exception:
+                        pass
+            if not clicked:
+                continue
+            try:
+                page.wait_for_timeout(150)
+            except Exception:
+                time.sleep(0.15)
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def _click_download(page: Any, click_selector: Optional[str] = None,
                     click_by: Any = None, variant: int = 0) -> bool:
     """触发页面自身的下载动作，使前端带上 PoW 验证凭据发请求。
@@ -646,7 +689,8 @@ def get_direct_link_browser(share_url: str, password: Optional[str] = None, *,
 
     原理：不逆向验证码，而是让站点自己的前端（Service Worker 预缓存的
     WASM SIMD 解题脚本）在真实 Chromium 里完成验证；脚本自动填提取码、
-    触发下载，并拦截 PUT /api/v3/share/download/{id} 的响应取回直链。
+    关闭右下角「文件快传」浮窗、触发下载，并拦截
+    PUT /api/v3/share/download/{id} 的响应取回直链。
     不下载文件、不落盘；若页面直接产生下载事件，只取 url 后 cancel。
 
     参数：
@@ -785,6 +829,7 @@ def get_direct_link_browser(share_url: str, password: Optional[str] = None, *,
             if not interactive:
                 filled = _fill_password(page, ref.password)
                 page.wait_for_timeout(600)
+                _close_quick_share_popup(page)
                 clicked = (_click_download(page, click_selector, click_by)
                            if "link" not in captured else True)
 
@@ -806,6 +851,7 @@ def get_direct_link_browser(share_url: str, password: Optional[str] = None, *,
                     last_try = time.monotonic()
                     if not filled:
                         filled = _fill_password(page, ref.password)
+                    _close_quick_share_popup(page)
                     # 40003/41709 说明上次点击没走到正确路径：
                     # 轮换到下一个同名候选再重点（唯一标识模式下 variant 恒为 0）
                     if target is None:
@@ -899,4 +945,12 @@ def get_direct_link_auto(share_url: str, password: Optional[str] = None, **kw) -
     except VerificationRequiredError:
         return get_direct_link_browser(share_url, password, headless=False, 
                                        click_by="/html/body/div[1]/div/main/div[2]/div[3]/div[3]/div[2]/button", **br_kw)
+
+
+def get_default_direct_link(**kw) -> str:
+    """解析 LANChat 内置 CS1.6 的默认分享链接，返回临时直链（str）。
+
+    kw 会传给 get_direct_link_auto（见其参数说明）。
+    """
+    return get_direct_link_auto(DEFAULT_SHARE_URL, DEFAULT_SHARE_PASSWORD, **kw)
 

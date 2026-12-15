@@ -35,7 +35,11 @@ a = Analysis(
     pathex=[SPECPATH],
     binaries=[],
     datas=_datas,                          # 使用动态构建的列表
-    hiddenimports=[],
+    hiddenimports=[
+        # 运行时动态/按需导入：直链解析与 Playwright 浏览器回退
+        'huang1111_extract',
+        'playwright.sync_api',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -43,7 +47,8 @@ a = Analysis(
         'xml', 'xmlrpc',
         'unittest', 'doctest', 'pydoc', 'pdb', 'difflib',
         'decimal', '_decimal',
-        'asyncio', 'concurrent', 'multiprocessing', 'sqlite3', '_sqlite3',
+        # 注意：asyncio / concurrent 是 playwright.sync_api 运行所必需的，不能排除
+        'multiprocessing', 'sqlite3', '_sqlite3',
         'bz2', '_bz2', 'lzma', '_lzma', 'compression.zstd', '_zstd',
         'tkinter.test', 'test',
     ],
