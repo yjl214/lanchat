@@ -1,6 +1,8 @@
 # lanchat
 
-> Codes by Deepseek
+> Codes by AI[^1]
+
+[^1]:代码可能没有经过完全人工审查，慎重使用
 
 ## 主要功能
 
@@ -11,7 +13,8 @@
     - 使用 ``taskkill /F /IM xxx`` 结束极域进程
 
 3. CS1.6支持
-    - 启动时在后台解析默认下载链接并多线程下载、解压 CS1.6，不阻塞昵称设置和主界面；下载过程中可在工具箱取消 [^1]
+    - 首次启动自动从 7z 直链（可配置）下载并解压 CS1.6
+    - 在后台下载，下载期间不影响使用
 
 更多功能敬请期待！
 
@@ -19,10 +22,12 @@
 
 ### 使用编译成果
 
-- 下载 release 中的 `lanchat.zip`，解压后运行其中的 `lanchat.exe` 即可
-    1. 初次运行需要下载并解压CS，时间取决于网速
+- 下载 [最新版release（GitHub）](https://github.com/yjl214/lanchat/releases/latest)[^2] 中的 `lanchat.zip`，解压后运行其中的 `lanchat.exe` 即可
+    1. 会自动在后台下载 CS1.6 且不影响使用
     2. 开始运行时需要设置昵称
 - `lanchat.zip` 中已附带 `config.toml`，解压后需与 `lanchat.exe` 保持在同一目录
+
+[^2]:[Gitee releases](https://gitee.com/baiyangw214/lanchat/releases/latest)
 
 #### 配置文件
 
