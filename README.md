@@ -1,8 +1,7 @@
 # lanchat
 
-> Codes by AI[^1]
-
-[^1]:代码可能没有经过完全人工审查，慎重使用
+> Codes by AI
+> 代码可能没有经过完全人工审查，慎重使用
 
 ## 主要功能
 
@@ -22,12 +21,10 @@
 
 ### 使用编译成果
 
-- 下载 [最新版release（GitHub）](https://github.com/yjl214/lanchat/releases/latest)[^2] 中的 `lanchat.zip`，解压后运行其中的 `lanchat.exe` 即可
-    1. 会自动在后台下载 CS1.6 且不影响使用
-    2. 开始运行时需要设置昵称
+- 下载最新版发布【[GitHub跳转](https://github.com/yjl214/lanchat/releases/latest)】【[Gitee跳转](https://gitee.com/baiyangw214/lanchat/releases/latest)】中的 `lanchat.zip`，解压后运行其中的 `lanchat.exe` 即可
+    - 会自动在后台下载 CS1.6 且不影响使用
+    - 开始运行时需要设置昵称
 - `lanchat.zip` 中已附带 `config.toml`，解压后需与 `lanchat.exe` 保持在同一目录
-
-[^2]:[Gitee releases](https://gitee.com/baiyangw214/lanchat/releases/latest)
 
 #### 配置文件
 

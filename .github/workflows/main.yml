@@ -92,7 +92,7 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Guard (缺配置直接失败，不制造「绿勾」)
+      - name: Guard  # 缺配置直接失败，不制造「绿勾」
         id: guard
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -191,13 +191,65 @@ jobs:
           if [ "$EXISTS" -gt 0 ] 2>/dev/null; then
             echo "同名附件已存在，跳过上传（重跑安全）"
           else
-            curl -fsS -X POST "$URL" \
+            SIZE=$(stat -c%s assets/lanchat.zip)
+            STALL_LIMIT="$GITEE_STALL_SECONDS"
+            TICK=10
+            PROGRESS=upload_progress.log
+            : > "$PROGRESS"
+
+            # --speed-limit 1 --speed-time N 是 curl 原生的「0 速度计时器」：
+            # 平均速率低于 1 B/s 持续 N 秒才中止，慢但有进展的上传不会被误杀
+            curl --progress-bar --connect-timeout 30 \
+                 --speed-limit 1 --speed-time "$STALL_LIMIT" \
+                 -o gitee_upload.json -w '%{http_code}' \
+                 -X POST "$URL" \
                  -F "access_token=$GITEE_TOKEN" \
-                 -F "file=@assets/lanchat.zip"
+                 -F "file=@assets/lanchat.zip" \
+                 2> "$PROGRESS" > gitee_upload.code &
+            CURL_PID=$!
+
+            echo "开始上传 $(awk -v s="$SIZE" 'BEGIN{printf "%.1f", s/1024/1024}') MiB，采样间隔 ${TICK}s，0 KB/s 判死阈值 ${STALL_LIMIT}s"
+            LAST_PCT=0
+            ZERO_SECS=0
+            ELAPSED=0
+            while kill -0 "$CURL_PID" 2>/dev/null; do
+              sleep "$TICK"
+              ELAPSED=$((ELAPSED + TICK))
+              PCT=$(tr '\r' '\n' < "$PROGRESS" | grep -oE '[0-9]+(\.[0-9]+)?%' | tail -1 | tr -d '%' || true)
+              [ -n "$PCT" ] || PCT=0
+              DELTA=$(awk -v a="$PCT" -v b="$LAST_PCT" 'BEGIN{d=a-b; if(d<0)d=0; printf "%.2f", d}')
+              SPEED=$(awk -v d="$DELTA" -v s="$SIZE" -v t="$TICK" 'BEGIN{printf "%.1f", d/100*s/t/1024}')
+              ZERO=$(awk -v d="$DELTA" 'BEGIN{print (d<=0)?1:0}')
+              if [ "$ZERO" = "1" ]; then
+                ZERO_SECS=$((ZERO_SECS + TICK))
+                echo "⏱ ${ELAPSED}s | ${PCT}% | ${SPEED} KB/s | 0 KB/s 已持续 ${ZERO_SECS}s / ${STALL_LIMIT}s"
+              else
+                ZERO_SECS=0
+                echo "↑ ${ELAPSED}s | ${PCT}% | ${SPEED} KB/s | 停滞计时已重置"
+              fi
+              if [ "$ZERO_SECS" -ge "$STALL_LIMIT" ]; then
+                echo "::error::上传停滞 ${ZERO_SECS}s，速度持续 0 KB/s，判定失败并终止 curl"
+                kill -TERM "$CURL_PID" 2>/dev/null || true
+                wait "$CURL_PID" 2>/dev/null || true
+                tail -c 500 "$PROGRESS"
+                exit 1
+              fi
+              LAST_PCT=$PCT
+            done
+
+            CURL_RC=0
+            wait "$CURL_PID" || CURL_RC=$?
+            [ "$CURL_RC" -eq 0 ] || {
+              echo "::error::curl 异常退出 rc=$CURL_RC"; tail -c 500 "$PROGRESS"; exit 1; }
+            CODE=$(cat gitee_upload.code)
+            [ "$CODE" = "201" ] || {
+              echo "::error::Gitee 附件上传失败 HTTP $CODE: $(cat gitee_upload.json)"; exit 1; }
+            AVG=$(awk -v s="$SIZE" -v t="$ELAPSED" 'BEGIN{printf "%.1f", s/t/1024}')
+            echo "✅ 上传完成，耗时 ${ELAPSED}s，平均 ${AVG} KB/s，HTTP $CODE"
           fi
 
       # 关键：把「curl 返回 200」和「Gitee 上真有东西」分开验证
-      - name: Verify (读回校验，杜绝「绿勾但没 Release」)
+      - name: Verify  # 读回校验，杜绝「绿勾但没 Release」
         if: steps.guard.outputs.ok == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
