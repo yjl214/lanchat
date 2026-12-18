@@ -3,7 +3,7 @@
 # LANChat 打包脚本（PyInstaller 6.x）
 #
 # 构建：  python -m PyInstaller lanchat.spec --noconfirm
-# 产物：  dist\lanchat.exe（单文件，首次运行从 7z 直链下载 CS1.6）
+# 产物：  dist\lanchat.exe（单文件，首次运行从配置的直链/蓝奏云分卷下载 CS1.6）
 #
 import os
 import sys
@@ -36,9 +36,8 @@ a = Analysis(
     binaries=[],
     datas=_datas,                          # 使用动态构建的列表
     hiddenimports=[
-        # 运行时动态/按需导入：直链解析与 Playwright 浏览器回退
-        'huang1111_extract',
-        'playwright.sync_api',
+        # 运行时动态/按需导入：蓝奏云分卷直链解析
+        'lanzou_extract',
     ],
     hookspath=[],
     hooksconfig={},
@@ -47,7 +46,7 @@ a = Analysis(
         'xml', 'xmlrpc',
         'unittest', 'doctest', 'pydoc', 'pdb', 'difflib',
         'decimal', '_decimal',
-        # 注意：asyncio / concurrent 是 playwright.sync_api 运行所必需的，不能排除
+        # 注意：asyncio / concurrent 不能排除（第三方依赖可能按需使用）
         'multiprocessing', 'sqlite3', '_sqlite3',
         'bz2', '_bz2', 'lzma', '_lzma', 'compression.zstd', '_zstd',
         'tkinter.test', 'test',

@@ -37,7 +37,10 @@ def base_dir():
 BASE_DIR = base_dir()
 CONFIG_PATH = os.path.join(BASE_DIR, "config.toml")
 
-DEFAULT_CONFIG = r"""# LANChat 配置文件
+DEFAULT_CS_SHARE_URL = "https://yjl214.lanzn.com/b00ybnm58f"
+DEFAULT_CS_SHARE_PASSWORD = "45yz"
+
+DEFAULT_CONFIG = f"""# LANChat 配置文件
 # 修改后重启程序生效。文件需与 lanchat.py（或 lanchat.exe）放在同一目录。
 
 [network]
@@ -57,9 +60,17 @@ max_history = 1000
 hint_max_lines = 8
 
 [cs]
-# 内置 CS1.6 安装包的 7z 直链（http/https）；留空时自动解析默认分享链接
+# 内置 CS1.6 安装包的 7z 直链（http/https）；填写后优先使用，忽略下方蓝奏云分享配置
 archive_url = ""
-# 下载的压缩包文件名
+# 蓝奏云分享链接（文件夹 /b<id> 或多文件分享页）；archive_url 留空时使用
+share_url = "{DEFAULT_CS_SHARE_URL}"
+# 蓝奏云分享提取码（也可写在 share_url 的 ?pwd= 中）
+share_password = "{DEFAULT_CS_SHARE_PASSWORD}"
+# 分卷文件名正则（第一个数字捕获组为卷号）；留空自动识别 .001 / _1.zip / part1.rar 等
+volume_pattern = ""
+# 可选：已通过 acw_sc__v2 挑战的浏览器 Cookie（原始字符串）；留空不使用
+cookies = ""
+# 下载的压缩包文件名（多分卷时自动命名为 <archive_name>.001/.002/...）
 archive_name = "CS1_6.7z"
 # 解压后的目录名
 dir_name = "CS1_6"
@@ -90,15 +101,35 @@ try:
     FONT = str(_config["ui"]["font"])
     MAX_HISTORY = int(_config["ui"]["max_history"])
     HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
-    CS_ARCHIVE_URL = str(_config["cs"]["archive_url"])
-    CS_ARCHIVE_NAME = str(_config["cs"]["archive_name"])
-    CS_DIR_NAME = str(_config["cs"]["dir_name"])
-    CS_EXE_NAMES = tuple(str(name) for name in _config["cs"]["exe_names"])
-    CS_STAMP_NAME = str(_config["cs"]["stamp_name"])
+    _cs_config = _config.get("cs", {}) or {}
+    CS_ARCHIVE_URL = str(_cs_config.get("archive_url", "") or "")
+    _share_url_raw = str(_cs_config.get("share_url", "") or "").strip()
+    if _share_url_raw:
+        CS_SHARE_URL = _share_url_raw
+        CS_SHARE_PASSWORD = str(_cs_config.get("share_password", "") or "")
+    else:
+        CS_SHARE_URL = DEFAULT_CS_SHARE_URL
+        CS_SHARE_PASSWORD = str(_cs_config.get("share_password", "")
+                                or DEFAULT_CS_SHARE_PASSWORD)
+    CS_VOLUME_PATTERN = str(_cs_config.get("volume_pattern", "") or "")
+    CS_COOKIES = str(_cs_config.get("cookies", "") or "")
+    CS_ARCHIVE_NAME = str(_cs_config.get("archive_name", "CS1_6.7z")
+                          or "CS1_6.7z")
+    CS_DIR_NAME = str(_cs_config.get("dir_name", "CS1_6") or "CS1_6")
+    CS_EXE_NAMES = tuple(
+        str(name) for name in (_cs_config.get("exe_names")
+                               or ["cs1.6.exe", "hl.exe"]))
+    CS_STAMP_NAME = str(_cs_config.get("stamp_name", ".extracted")
+                        or ".extracted")
+    CS_RESOLVE_KW = {}
+    if CS_VOLUME_PATTERN:
+        CS_RESOLVE_KW["pattern"] = CS_VOLUME_PATTERN
+    if CS_COOKIES:
+        CS_RESOLVE_KW["cookies"] = CS_COOKIES
     TARGET_PROCESSES = [str(name) for name in _config["processes"]["targets"]]
     DATA_DIR = (str(_config["paths"]["data_dir"])
                 or os.path.join(BASE_DIR, "data"))
-except (OSError, ValueError, KeyError, TypeError) as _config_error:
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as _config_error:
     _error_text = (f"无法读取配置文件：{CONFIG_PATH}\n{_config_error}\n\n"
                    "请确认 config.toml 与程序在同一目录，且内容格式正确。")
     try:
@@ -272,7 +303,8 @@ class ChatApp:
         state = st.get("state")
         if st.get("active") or state in CSDownloader.ACTIVE_STATES:
             if state == "downloading":
-                return "内置 CS1.6 下载中：" + self._format_progress(st)
+                return ("内置 CS1.6 下载中" + self._volume_suffix(st) + "："
+                        + self._format_progress(st))
             if state == "extracting":
                 return "内置 CS1.6 正在解压…"
             return "内置 CS1.6 正在获取下载链接…"
@@ -281,6 +313,11 @@ class ChatApp:
         if state == "cancelled":
             return "内置 CS1.6 下载已取消（可点击「重试下载」）"
         return "内置 CS1.6 未下载"
+
+    @staticmethod
+    def _volume_suffix(st):
+        volumes = int(st.get("volumes") or 0)
+        return f"（共 {volumes} 卷）" if volumes > 1 else ""
 
     @staticmethod
     def _format_progress(st):
@@ -304,7 +341,8 @@ class ChatApp:
     def _describe_download_hint(self, st):
         state = st.get("state")
         if state == "downloading":
-            return "⏳ 内置 CS1.6 下载中：" + self._format_progress(st)
+            return ("⏳ 内置 CS1.6 下载中" + self._volume_suffix(st) + "："
+                    + self._format_progress(st))
         if state == "resolving" or (st.get("active") and state == "idle"):
             return "⏳ 内置 CS1.6：正在获取下载链接…"
         if state == "extracting":
@@ -340,7 +378,8 @@ class ChatApp:
     def _apply_cs_status(self, st, initial=False):
         state = st.get("state")
         key = (state, st.get("active"), st.get("done") // 4096,
-               st.get("total") // 4096, st.get("percent"), st.get("error"))
+               st.get("total") // 4096, st.get("percent"), st.get("error"),
+               st.get("volumes"))
         if key == self._cs_status_key and not initial:
             return
         prev_state = self._cs_last_state
@@ -1033,8 +1072,11 @@ def main():
         exe_names=CS_EXE_NAMES,
         stamp_name=CS_STAMP_NAME,
         magic=APP_MAGIC,
+        share_url=CS_SHARE_URL,
+        share_password=CS_SHARE_PASSWORD,
+        resolve_kw=CS_RESOLVE_KW,
     )
-    # 与昵称设置窗口同时进行：解析默认链接（仅在未配置直链时）、下载并解压
+    # 与昵称设置窗口同时进行：解析分享链接（仅在未配置直链时）、下载并解压
     downloader.start()
 
     try:

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""LANChat 下载层：后台解析默认链接、下载并解压内置 CS1.6。
+"""LANChat 下载层：后台解析分享链接、下载并解压内置 CS1.6。
 
 链接优先级：config.toml 的 [cs] archive_url 为 http/https 直链时直接使用；
-否则调用 huang1111_extract.get_default_direct_link() 获取默认分享的解析直链。
+否则调用 lanzou_extract.get_volumes() 解析蓝奏云分享，按解析顺序把多分卷
+本地重编号为 <archive_name>.001/.002/... 后依次下载、连续解压。
 所有操作在工作线程中执行，状态通过 get_status() 供 UI 轮询。
 """
 import locale
@@ -22,6 +23,10 @@ DEFAULT_THREADS = 8
 MIN_PARALLEL_SIZE = 1 << 20
 _READ_CHUNK = 1 << 16
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+0-0/(\d+)", re.I)
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)i?B?\s*$", re.I)
+_SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30,
+               "T": 1 << 40, "P": 1 << 50}
+_VOLUME_TAIL_RE = re.compile(r"\.[0-9]{3}$")
 
 
 class _RangeUnsupported(Exception):
@@ -47,12 +52,35 @@ def _remove_path(path):
         pass
 
 
-def _extract_command(archive, stage):
-    """优先用 7z，没有则退回 Windows 自带的 tar（bsdtar 支持 7z 格式）"""
-    for name in ("7z.exe", "7za.exe", "7zr.exe", "7zz.exe"):
+def _parse_size(text):
+    """把蓝奏云返回的体积字符串（如 "90.0 M"）换算成字节，无法识别时返回 0"""
+    if text is None:
+        return 0
+    s = str(text).strip().replace(",", "")
+    m = _SIZE_RE.match(s)
+    if not m:
+        return 0
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0
+    unit = _SIZE_UNITS.get(m.group(2).upper(), 1)
+    return max(0, int(value * unit))
+
+
+def _extract_command(archive, stage, multi_volume=False):
+    """优先用 7z，单文件没有 7z 时退回 Windows 自带的 tar（bsdtar）。
+
+    多分卷压缩包必须由 7-Zip 连续解压，找不到 7z 时返回 None 由调用方报错，
+    不能退到 bsdtar，避免静默解坏。
+    """
+    for name in ("7z.exe", "7za.exe", "7zr.exe", "7zz.exe",
+                 "7z", "7za", "7zr", "7zz"):
         exe = shutil.which(name)
         if exe:
             return [exe, "x", archive, "-o" + stage, "-y", "-bso0", "-bsp0"]
+    if multi_volume:
+        return None
     tar = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                        "System32", "tar.exe")
     if not os.path.isfile(tar):
@@ -66,13 +94,16 @@ def _run_extractor(cmd, cancel=None):
     """执行解压命令；取消时结束子进程并抛 DownloadCancelled"""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=_CREATE_NO_WINDOW)
-    while proc.poll() is None:
-        if cancel is not None and cancel.is_set():
-            proc.kill()
-            proc.communicate()
-            raise DownloadCancelled()
-        time.sleep(0.1)
-    _out, err = proc.communicate()
+    err = b""
+    while True:
+        try:
+            _out, err = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                proc.communicate()
+                raise DownloadCancelled()
     if proc.returncode != 0:
         msg = err.decode(locale.getpreferredencoding(False), "replace").strip()
         raise OSError("解压失败" + (f"：{msg[:300]}" if msg else "（解压工具返回错误）"))
@@ -269,19 +300,31 @@ def _download_parallel(url, dest, total, progress=None, cancel=None,
 
 def download_archive(url, dest, progress=None, cancel=None,
                      user_agent="LANCHAT-V5", threads=DEFAULT_THREADS):
-    """下载 7z 到 dest；progress(已下载字节数, 总字节数)，取消时抛 DownloadCancelled。
+    """下载单个文件到 dest；progress(已下载字节数, 总字节数)，取消时抛 DownloadCancelled。
 
     服务器支持 Range 时使用多线程分段下载；否则自动回退到单线程下载。
+    并行失败回退单线程时用峰值保护，避免进度条回退。
     """
     if cancel is not None and cancel.is_set():
         raise DownloadCancelled()
+    peak = [0]
+
+    def emit(done, total):
+        if progress is None:
+            return
+        if done < peak[0]:
+            done = peak[0]
+        else:
+            peak[0] = done
+        progress(done, total)
+
     if threads and threads > 1:
         total = _probe_total_size(url, user_agent)
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled()
         if total and total >= MIN_PARALLEL_SIZE:
             try:
-                return _download_parallel(url, dest, total, progress, cancel,
+                return _download_parallel(url, dest, total, emit, cancel,
                                           user_agent, threads)
             except DownloadCancelled:
                 raise
@@ -289,7 +332,105 @@ def download_archive(url, dest, progress=None, cancel=None,
                 _remove_path(dest)
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelled()
-    return _download_single(url, dest, progress, cancel, user_agent)
+    return _download_single(url, dest, emit, cancel, user_agent)
+
+
+def _entry_parts(entry):
+    """从 (直链, 卷号, 文件名, 体积提示) / Volume / dict 中取出字段"""
+    if isinstance(entry, dict):
+        url = entry.get("direct_url") or entry.get("url") or ""
+        index = entry.get("index") or 0
+        name = entry.get("name") or ""
+        size = entry.get("size") or ""
+    elif isinstance(entry, (tuple, list)):
+        url = entry[0] if len(entry) > 0 else ""
+        index = entry[1] if len(entry) > 1 else 0
+        name = entry[2] if len(entry) > 2 else ""
+        size = entry[3] if len(entry) > 3 else ""
+    else:
+        url = getattr(entry, "direct_url", "") or ""
+        index = getattr(entry, "index", 0) or 0
+        name = getattr(entry, "name", "") or ""
+        size = getattr(entry, "size", "") or ""
+    return str(url).strip(), index, str(name), str(size)
+
+
+def download_archives(entries, dest_paths, progress=None, cancel=None,
+                      user_agent="LANCHAT-V5", threads=DEFAULT_THREADS):
+    """按解析顺序逐卷下载，并把各卷进度合并为一条累计进度。
+
+    entries     [(直链, 卷号, 文件名, 体积提示), ...]（也接受 Volume）
+    dest_paths  与 entries 等长的本地路径列表；也可传单个基准路径，多卷时
+                自动展开为 <base>.001/.002/...
+    progress    回调 progress(累计已下载字节数, 累计总字节数)
+    返回累计下载的总字节数。
+    """
+    entries = list(entries or [])
+    if not entries:
+        raise OSError("没有可下载的分卷")
+    if isinstance(dest_paths, (str, bytes, os.PathLike)):
+        base = os.fsdecode(dest_paths)
+        if len(entries) == 1:
+            paths = [base]
+        else:
+            paths = [f"{base}.{i:03d}" for i in range(1, len(entries) + 1)]
+    else:
+        paths = [os.fsdecode(p) for p in dest_paths]
+    if len(paths) != len(entries):
+        raise ValueError("分卷数量与目标路径数量不一致")
+    if cancel is not None and cancel.is_set():
+        raise DownloadCancelled()
+
+    parts = [_entry_parts(e) for e in entries]
+    for url, _index, _name, _size in parts:
+        if not url:
+            raise OSError("分卷下载直链为空")
+
+    total_sizes = []
+    for url, _index, _name, hint in parts:
+        probed = _probe_total_size(url, user_agent)
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled()
+        total_sizes.append(int(probed) if probed else _parse_size(hint))
+
+    supplied_total = sum(total_sizes)
+    if progress is not None:
+        progress(0, supplied_total)
+
+    completed = 0
+    peak_done = 0
+    peak_total = supplied_total
+
+    for i, ((url, _index, _name, _hint), dest) in enumerate(zip(parts, paths)):
+        base_done = completed
+
+        def on_piece(done, total, i=i, base_done=base_done):
+            nonlocal peak_done, peak_total
+            if total and total > 0:
+                total_sizes[i] = int(total)
+            cur = base_done + int(done or 0)
+            total_now = sum(total_sizes)
+            if cur > total_now:
+                total_now = cur
+            if cur < peak_done:
+                cur = peak_done
+            else:
+                peak_done = cur
+            if total_now < peak_total:
+                total_now = peak_total
+            else:
+                peak_total = total_now
+            if progress is not None:
+                progress(cur, total_now)
+
+        downloaded = download_archive(url, dest, on_piece, cancel,
+                                      user_agent, threads)
+        completed += int(downloaded or 0)
+
+    if progress is not None:
+        final_total = max(peak_total, completed)
+        progress(max(peak_done, completed), final_total)
+    return completed
 
 
 class CSDownloader:
@@ -299,7 +440,8 @@ class CSDownloader:
 
     def __init__(self, base_dir, *, archive_url="", archive_name="CS1_6.7z",
                  dir_name="CS1_6", exe_names=("cs1.6.exe", "hl.exe"),
-                 stamp_name=".extracted", magic="LANCHAT-V5"):
+                 stamp_name=".extracted", magic="LANCHAT-V5",
+                 share_url="", share_password="", resolve_kw=None):
         self.base_dir = base_dir
         self.archive_url = (archive_url or "").strip()
         self.archive_name = archive_name
@@ -307,10 +449,14 @@ class CSDownloader:
         self.exe_names = tuple(exe_names)
         self.stamp_name = stamp_name
         self.magic = magic
+        self.share_url = (share_url or "").strip()
+        self.share_password = str(share_password or "")
+        self.resolve_kw = dict(resolve_kw or {})
 
         self.cs_dir = os.path.join(base_dir, dir_name)
         self.archive_path = os.path.join(base_dir, archive_name)
         self.stage_dir = self.cs_dir + ".part"
+        self._volume_paths = []
 
         self._cancel = threading.Event()
         self._state_lock = threading.Lock()
@@ -324,6 +470,7 @@ class CSDownloader:
             "percent": None,
             "path": None,
             "error": None,
+            "volumes": 0,
             "updated": time.time(),
         }
         path = self.exe_path()
@@ -378,6 +525,7 @@ class CSDownloader:
                 state="downloading" if self._is_http_url(self.archive_url)
                 else "resolving",
                 done=0, total=0, percent=None, error=None, path=None,
+                volumes=0,
             )
             self._thread = threading.Thread(target=self._run, daemon=True,
                                             name="cs-downloader")
@@ -394,9 +542,22 @@ class CSDownloader:
             thread.join(timeout)
 
     def cleanup_residue(self):
-        """删除下载的 7z 和解压中转目录等残留"""
+        """删除下载的压缩包（含分卷）和解压中转目录等残留"""
+        for path in list(self._volume_paths):
+            _remove_path(path)
+        self._volume_paths = []
         _remove_path(self.archive_path)
         _remove_path(self.stage_dir)
+        archive_dir = os.path.dirname(self.archive_path) or self.base_dir
+        archive_base = os.path.basename(self.archive_path)
+        pattern = re.compile(re.escape(archive_base) + r"\.[0-9][0-9][0-9]$")
+        try:
+            names = os.listdir(archive_dir)
+        except OSError:
+            return
+        for name in names:
+            if pattern.match(name):
+                _remove_path(os.path.join(archive_dir, name))
 
     # ------------------------- 后台工作线程 -------------------------
     @staticmethod
@@ -408,20 +569,71 @@ class CSDownloader:
         if self._cancel.is_set():
             raise DownloadCancelled()
 
-    def _resolve_url(self):
+    @staticmethod
+    def _volume_tuple(volume):
+        if isinstance(volume, dict):
+            url = volume.get("direct_url") or volume.get("url") or ""
+            index = volume.get("index") or 0
+            name = volume.get("name") or ""
+            size = volume.get("size") or ""
+        elif isinstance(volume, (tuple, list)):
+            url = volume[0] if len(volume) > 0 else ""
+            index = volume[1] if len(volume) > 1 else 0
+            name = volume[2] if len(volume) > 2 else ""
+            size = volume[3] if len(volume) > 3 else ""
+        else:
+            url = getattr(volume, "direct_url", "") or ""
+            index = getattr(volume, "index", 0) or 0
+            name = getattr(volume, "name", "") or ""
+            size = getattr(volume, "size", "") or ""
+        return str(url).strip(), index, str(name), str(size)
+
+    def _resolve_volumes(self):
+        """返回 [(直链, 卷号, 文件名, 体积提示), ...]。
+
+        archive_url 为 http/https 直链时走原单文件优先级，不碰解析层；
+        否则调用 lanzou_extract.get_volumes() 解析蓝奏云分享，解析层的
+        ExtractError 等异常不包装直接冒泡，便于 UI 展示具体原因。
+        """
         if self._is_http_url(self.archive_url):
-            return self.archive_url
+            return [(self.archive_url, 0, self.archive_name, "")]
         self._update(state="resolving")
-        from huang1111_extract import get_default_direct_link
-        url = get_default_direct_link()
-        if not self._is_http_url(url):
-            raise OSError("未获取到有效的 CS1.6 下载链接")
-        return url.strip()
+        if not self.share_url:
+            raise OSError(
+                "未配置 CS1.6 下载链接：请在 config.toml 的 [cs] 段填写 "
+                "archive_url（http/https 直链）或 share_url（蓝奏云分享链接）"
+            )
+        from lanzou_extract import get_volumes
+        volumes = get_volumes(self.share_url, self.share_password or None,
+                              **self.resolve_kw)
+        if not volumes:
+            raise OSError("未从蓝奏云分享链接解析到任何文件")
+        entries = []
+        for volume in volumes:
+            url, index, name, size = self._volume_tuple(volume)
+            if not self._is_http_url(url):
+                raise OSError("未从蓝奏云解析到有效的文件下载直链")
+            entries.append((url, index, name, size))
+        return entries
+
+    def _local_volume_paths(self, entries):
+        """不看远端文件名，按解析顺序重编号：多卷生成 <archive_name>.001/.002/..."""
+        if len(entries) == 1:
+            return [self.archive_path]
+        return [f"{self.archive_path}.{i:03d}"
+                for i in range(1, len(entries) + 1)]
 
     def extract_archive(self, archive, cancel=None):
-        """把下载好的压缩包解压到 cs_dir，返回启动程序路径；取消或失败时清掉残留并抛异常"""
-        cmd = _extract_command(archive, self.stage_dir)
+        """把下载好的压缩包解压到 cs_dir，返回启动程序路径；取消或失败时清掉残留并抛异常
+
+        多分卷时 archive 传首卷（.001），7-Zip 会自动接上同目录的后续分卷。
+        """
+        multi_volume = bool(_VOLUME_TAIL_RE.search(archive or "")) or \
+            len(self._volume_paths) > 1
+        cmd = _extract_command(archive, self.stage_dir, multi_volume)
         if cmd is None:
+            if multi_volume:
+                raise OSError("多分卷压缩包需要 7z 解压（未找到 7z/7za/7zr/7zz）")
             raise OSError("未找到可用的解压工具（需要 7z，或 Windows 自带的 tar）")
 
         _remove_path(self.stage_dir)
@@ -462,25 +674,31 @@ class CSDownloader:
                 self._update(state="done", path=path, percent=100)
                 return
             self._check_cancel()
-            url = self._resolve_url()
+            entries = self._resolve_volumes()
             self._check_cancel()
+            paths = self._local_volume_paths(entries)
+            self._volume_paths = paths
             self._update(state="downloading", done=0, total=0, percent=None,
-                         error=None)
+                         error=None, volumes=len(paths))
             last_update = [0.0]
+            last_total = [0]
 
             def on_progress(done, total):
+                last_total[0] = total
                 now = time.monotonic()
                 if now - last_update[0] < 0.1 and (not total or done < total):
                     return
                 last_update[0] = now
                 self._update_progress(done, total)
 
-            download_archive(url, self.archive_path, on_progress, self._cancel,
-                             self.magic)
+            downloaded = download_archives(
+                entries, paths, on_progress, self._cancel, self.magic)
             self._check_cancel()
+            total_for_status = last_total[0] or downloaded
+            self._update_progress(downloaded, total_for_status)
             self._update(state="extracting", percent=100)
-            path = self.extract_archive(self.archive_path, self._cancel)
-            _remove_path(self.archive_path)
+            path = self.extract_archive(paths[0], self._cancel)
+            self.cleanup_residue()
             self._update(state="done", path=path, percent=100)
         except DownloadCancelled:
             self.cleanup_residue()
