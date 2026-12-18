@@ -68,7 +68,7 @@ share_url = "{DEFAULT_CS_SHARE_URL}"
 share_password = "{DEFAULT_CS_SHARE_PASSWORD}"
 # 分卷文件名正则（第一个数字捕获组为卷号）；留空自动识别 .001 / _1.zip / part1.rar 等
 volume_pattern = ""
-# 可选：已通过 acw_sc__v2 挑战的浏览器 Cookie（原始字符串）；留空不使用
+# 可选：额外 Cookie（原始字符串）；一般无需填写，acw_sc__v2 挑战会自动求解
 cookies = ""
 # 下载的压缩包文件名（多分卷时自动命名为 <archive_name>.001/.002/...）
 archive_name = "CS1_6.7z"

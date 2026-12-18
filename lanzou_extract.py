@@ -30,10 +30,12 @@ lanzou_extract —— 蓝奏云分享链接分卷直链解析库（纯 requests�
     # 需要文件名、体积、详情页时用 get_volumes(...)，返回 list[Volume]
 
 关于 acw_sc__v2：
-    蓝奏云在部分线路上会下发 acw_sc__v2 挑战页。本库不破解、不执行远端 JS，
-    命中时抛 ChallengeRequiredError；可在浏览器打开一次分享页，把该请求的
-    Cookie 与相关请求头通过 cookies= / headers= 传入，复用已通过的会话。
-    常规分享下载没有验证码，不需要 Playwright 等浏览器重量级方案。
+    蓝奏云在部分线路上会下发 acw_sc__v2 挑战页（阿里云 WAF 的 JS 挑战）：
+    页面脚本只用固定的字符置换与异或对页面上的 arg1 做本地计算并写入 cookie。
+    没有交互式验证码，本库直接用纯 Python 复算该 cookie 并自动重试，无需手动
+    复制 Cookie 或启动浏览器。仅当页面结构变化导致自动求解失败时才抛
+    ChallengeRequiredError，此时可通过 cookies= / headers= 传入浏览器会话。
+    prepare_download() 还会自动处理直链上的同类挑战与 302 跳转。
 
 仅用于你有权访问、且已合法获得提取码的分享；不做提取码爆破、不做验证绕过。
 """
@@ -54,6 +56,7 @@ except ImportError as _e:  # 库场景下不 sys.exit，转成可捕获的导入
 
 __all__ = [
     "get_volume_links", "get_volumes", "Volume",
+    "prepare_download", "solve_acw_sc_v2",
     "ExtractError", "ChallengeRequiredError", "VolumeOrderError",
 ]
 
@@ -64,6 +67,14 @@ _UA = (
 )
 _PAGE_SIZE = 50          # filemoreajax 每页固定 50 条
 _CHALLENGE_MARK = "acw_sc__v2"
+_ARG1_RE = re.compile(r"arg1\s*=\s*['\"]([0-9A-Fa-f]+)['\"]")
+_ACW_POS_RE = re.compile(r"var\s+m\s*=\s*\[([0-9a-fx,\s]+)\]", re.I)
+# acw_sc__v2 挑战页脚本里的固定字符置换表与异或密钥（算法确定，无需执行 JS）
+_ACW_POS = (0xf, 0x23, 0x1d, 0x18, 0x21, 0x10, 0x1, 0x26, 0xa, 0x9,
+            0x13, 0x1f, 0x28, 0x1b, 0x16, 0x17, 0x19, 0xd, 0x6, 0xb,
+            0x27, 0x12, 0x14, 0x8, 0xe, 0x15, 0x20, 0x1a, 0x2, 0x1e,
+            0x7, 0x4, 0x11, 0x5, 0x3, 0x1c, 0x22, 0x25, 0xc, 0x24)
+_ACW_KEY = "3000176000856006061501533003690027800375"
 
 # 分卷文件名的卷号识别：覆盖 .7z.001 / _1.zip / .part1.rar / .z01 / 1.zip 等
 _VOL_INDEX_PATTERNS = (
@@ -80,7 +91,7 @@ class ExtractError(Exception):
 
 
 class ChallengeRequiredError(ExtractError):
-    """命中 acw_sc__v2 挑战页，需复用浏览器中已通过验证的 Cookie"""
+    """命中 acw_sc__v2 挑战页且自动求解失败，需手动传入浏览器 Cookie 兜底"""
 
 
 class VolumeOrderError(ExtractError):
@@ -204,20 +215,70 @@ def _looks_challenge(r: requests.Response) -> bool:
     return "html" in ctype and _CHALLENGE_MARK in r.text[:20000]
 
 
+def solve_acw_sc_v2(html: str) -> Optional[str]:
+    """从 acw_sc__v2 挑战页计算 cookie 值；不是挑战页返回 None。
+
+    蓝奏云部分线路会下发 acw_sc__v2 挑战页（阿里云 WAF）：页面脚本用
+    固定的字符置换表与密钥对 arg1 做本地计算后写入 cookie 并刷新。
+    该计算完全确定，这里用纯 Python 复算，不需要浏览器。
+    """
+    m = _ARG1_RE.search(html or "")
+    if not m:
+        return None
+    arg1 = m.group(1)
+    pos = _ACW_POS
+    pm = _ACW_POS_RE.search(html)
+    if pm:
+        try:
+            parsed = tuple(int(x.strip(), 0)
+                           for x in pm.group(1).split(",") if x.strip())
+        except ValueError:
+            parsed = ()
+        if len(parsed) == len(arg1):
+            pos = parsed
+    if len(pos) != len(arg1):
+        return None
+    ordered = [""] * len(pos)
+    for index, ch in enumerate(arg1):
+        for slot, number in enumerate(pos):
+            if number == index + 1:
+                ordered[slot] = ch
+    joined = "".join(ordered)
+    limit = min(len(joined), len(_ACW_KEY))
+    out = []
+    for i in range(0, limit - 1, 2):
+        out.append(f"{int(joined[i:i + 2], 16) ^ int(_ACW_KEY[i:i + 2], 16):02x}")
+    return "".join(out) or None
+
+
+def _set_acw_cookie(session: requests.Session, value: str, url: str) -> bool:
+    host = urlparse(url).hostname
+    if not host or not value:
+        return False
+    session.cookies.set(_CHALLENGE_MARK, value, domain=host, path="/")
+    return True
+
+
 def _request(session: requests.Session, method: str, url: str, *,
              timeout: int, retries: int, delay: float = 0.0,
              **kw) -> requests.Response:
     last: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         try:
-            _throttle(session, delay)
-            r = session.request(method, url, timeout=timeout, **kw)
+            r = None
+            for _ in range(3):
+                _throttle(session, delay)
+                r = session.request(method, url, timeout=timeout, **kw)
+                if not _looks_challenge(r):
+                    break
+                value = solve_acw_sc_v2(r.text)
+                if not (value and _set_acw_cookie(session, value, r.url or url)):
+                    break
             if _looks_challenge(r):
                 raise ChallengeRequiredError(
-                    "命中蓝奏云 acw_sc__v2 挑战页（不是提取码问题）。"
-                    "请在浏览器打开一次该分享页，把 Network 里请求的 Cookie 通过 "
-                    "cookies= 传入；必要时连同 X-... 校验头用 headers= 传入，"
-                    "本库不破解、不执行远端 JS。"
+                    "命中蓝奏云 acw_sc__v2 挑战页且自动求解失败（不是提取码问题）。"
+                    "可先在浏览器打开一次该分享页，把 Cookie 通过 cookies= 传入；"
+                    "必要时连同 X-... 校验头用 headers= 传入。"
                 )
             r.raise_for_status()
             return r
@@ -618,8 +679,8 @@ def get_volumes(share_url: str, password: Optional[str] = None, *,
         base         可选，覆盖站点域名（默认从链接推断）
         timeout      单次请求超时秒数
         retries      失败重试次数（带指数退避）
-        cookies      可选，浏览器已通过 acw_sc__v2 挑战后的会话 Cookie；
-                     dict 或原始 Cookie 字符串
+        cookies      可选，额外 Cookie；一般无需传入（acw_sc__v2 挑战会自动
+                     求解），dict 或原始 Cookie 字符串
         headers      可选，额外请求头 dict，可覆盖默认头
         pattern      可选，自定义分卷文件名正则；第一个数字捕获组作为卷号
         strict       True 时校验分卷编号连续且无重复（缺卷抛 VolumeOrderError）
@@ -659,6 +720,106 @@ def get_volumes(share_url: str, password: Optional[str] = None, *,
         out.append(Volume(index=e["index"], name=e["name"] or inf, size=e["size"],
                           detail_url=e["detail_url"], direct_url=link))
     return out
+
+
+def _solve_download_verify(session: requests.Session, page_url: str,
+                           text: str, *, timeout: int) -> str:
+    """处理蓝奏 CDN 的“系统发现您的网络异常”验证页，返回验证后的地址"""
+    m_file = re.search(r"['\"]file['\"]\s*:\s*['\"]([^'\"]+)['\"]", text)
+    m_sign = re.search(r"['\"]sign['\"]\s*:\s*['\"]([^'\"]+)['\"]", text)
+    if not (m_file and m_sign):
+        raise ExtractError("蓝奏云下载验证页缺少 file/sign 参数")
+    ajax_url = urljoin(page_url, "ajax.php")
+    headers = {"Referer": page_url, "X-Requested-With": "XMLHttpRequest"}
+    last: Optional[Exception] = None
+    for el in (2, 1, 3):
+        try:
+            rr = session.post(ajax_url, data={"file": m_file.group(1),
+                                              "sign": m_sign.group(1),
+                                              "el": el},
+                              headers=headers, timeout=timeout)
+            j = _json(rr)
+        except ExtractError as e:
+            last = e
+            continue
+        link = str(j.get("url") or "")
+        if str(j.get("zt")) == "1" and link and "SignError" not in link:
+            return urljoin(page_url, link)
+        last = ExtractError(f"el={el} 返回：{str(j)[:120]}")
+    raise ExtractError(
+        "蓝奏云网络异常验证未能自动通过，请在浏览器打开下载链接完成验证后重试"
+        + (f"（{last}）" if last else "")
+    )
+
+
+def prepare_download(url: str, *, timeout: int = 20,
+                     user_agent: Optional[str] = None,
+                     cookies: Any = None,
+                     headers: Optional[dict] = None) -> tuple:
+    """探测文件直链：自动通过 acw_sc__v2 挑战与 302 跳转。
+
+    只读取响应头和少量 HTML 判断页面类型，不下载文件内容；返回
+    (最终直链, cookies_dict)，后续请求该直链时应携带返回的 cookies。
+    """
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise ExtractError(f"无效的下载直链：{url[:120]}")
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": user_agent or _UA,
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    })
+    if cookies:
+        if isinstance(cookies, str):
+            session.headers["Cookie"] = cookies
+        elif isinstance(cookies, dict):
+            session.cookies.update(cookies)
+        else:
+            raise ExtractError("cookies 需为 dict 或原始 Cookie 字符串")
+    if headers:
+        session.headers.update(headers)
+
+    current = url
+    for _ in range(8):
+        try:
+            r = session.get(current, timeout=timeout, stream=True,
+                            allow_redirects=False)
+        except requests.RequestException as e:
+            raise ExtractError(f"探测下载直链失败：{e}") from e
+        try:
+            loc = r.headers.get("Location")
+            if r.status_code in (301, 302, 303, 307, 308) and loc:
+                current = urljoin(current, loc)
+                continue
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            text = ""
+            if "html" in ctype:
+                raw = bytearray()
+                for chunk in r.iter_content(8192):
+                    raw.extend(chunk)
+                    if len(raw) >= 32768:
+                        break
+                text = raw.decode("utf-8", "ignore")
+            if _CHALLENGE_MARK in text[:20000] and _ARG1_RE.search(text):
+                value = solve_acw_sc_v2(text)
+                if not (value and _set_acw_cookie(session, value,
+                                                  r.url or current)):
+                    raise ChallengeRequiredError(
+                        "下载直链命中 acw_sc__v2 挑战页且自动求解失败，"
+                        "可通过 cookies= 传入浏览器中已通过的 Cookie"
+                    )
+                continue
+            if "down_r" in text and "ajax.php" in text:
+                current = _solve_download_verify(session, r.url or current,
+                                                 text, timeout=timeout)
+                continue
+            if r.status_code >= 400:
+                raise ExtractError(f"下载直链返回 HTTP {r.status_code}")
+            return current, {c.name: c.value for c in session.cookies}
+        finally:
+            r.close()
+    raise ExtractError("探测下载直链失败：挑战或跳转次数过多")
 
 
 def get_volume_links(share_url: str, password: Optional[str] = None, **kw) -> list:

@@ -129,11 +129,43 @@ def _merge_tree(src, dst):
     return count
 
 
+def _cookie_header(cookies):
+    """把 dict / 原始字符串形式的 Cookie 规范成请求头值"""
+    if not cookies:
+        return None
+    if isinstance(cookies, str):
+        return cookies.strip() or None
+    if isinstance(cookies, dict):
+        text = "; ".join(f"{k}={v}" for k, v in cookies.items() if k)
+        return text or None
+    return None
+
+
+def _request_headers(user_agent, cookies=None, extra=None):
+    headers = {"User-Agent": user_agent}
+    cookie = _cookie_header(cookies)
+    if cookie:
+        headers["Cookie"] = cookie
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _prepare_download(url, user_agent="LANCHAT-V5"):
+    """探测直链：自动通过蓝奏云 acw_sc__v2 挑战与跳转，返回 (直链, cookies)"""
+    try:
+        from lanzou_extract import prepare_download
+    except ImportError:
+        return url, None
+    return prepare_download(url, user_agent=user_agent)
+
+
 def _download_single(url, dest, progress=None, cancel=None,
-                     user_agent="LANCHAT-V5"):
+                     user_agent="LANCHAT-V5", cookies=None):
     if cancel is not None and cancel.is_set():
         raise DownloadCancelled()
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    req = urllib.request.Request(
+        url, headers=_request_headers(user_agent, cookies))
     done = 0
     with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
         total = int(resp.headers.get("Content-Length") or 0)
@@ -154,10 +186,11 @@ def _download_single(url, dest, progress=None, cancel=None,
     return done
 
 
-def _probe_total_size(url, user_agent):
+def _probe_total_size(url, user_agent, cookies=None):
     """用 Range: bytes=0-0 探测服务器是否支持分段下载，返回文件总大小。"""
     req = urllib.request.Request(
-        url, headers={"User-Agent": user_agent, "Range": "bytes=0-0"})
+        url, headers=_request_headers(user_agent, cookies,
+                                      {"Range": "bytes=0-0"}))
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
@@ -174,7 +207,8 @@ def _probe_total_size(url, user_agent):
 
 
 def _download_parallel(url, dest, total, progress=None, cancel=None,
-                       user_agent="LANCHAT-V5", threads=DEFAULT_THREADS):
+                       user_agent="LANCHAT-V5", threads=DEFAULT_THREADS,
+                       cookies=None):
     if cancel is not None and cancel.is_set():
         raise DownloadCancelled()
     threads = max(2, min(int(threads), 16))
@@ -221,8 +255,9 @@ def _download_parallel(url, dest, total, progress=None, cancel=None,
                     return
                 try:
                     req = urllib.request.Request(
-                        url, headers={"User-Agent": user_agent,
-                                      "Range": f"bytes={pos}-{seg_end}"})
+                        url, headers=_request_headers(
+                            user_agent, cookies,
+                            {"Range": f"bytes={pos}-{seg_end}"}))
                     with urllib.request.urlopen(req, timeout=30) as resp:
                         status = getattr(resp, "status", None) or resp.getcode()
                         if status != 206:
@@ -299,11 +334,13 @@ def _download_parallel(url, dest, total, progress=None, cancel=None,
 
 
 def download_archive(url, dest, progress=None, cancel=None,
-                     user_agent="LANCHAT-V5", threads=DEFAULT_THREADS):
+                     user_agent="LANCHAT-V5", threads=DEFAULT_THREADS,
+                     cookies=None):
     """下载单个文件到 dest；progress(已下载字节数, 总字节数)，取消时抛 DownloadCancelled。
 
     服务器支持 Range 时使用多线程分段下载；否则自动回退到单线程下载。
     并行失败回退单线程时用峰值保护，避免进度条回退。
+    cookies 为可选 Cookie dict/字符串，随每次请求一起发送。
     """
     if cancel is not None and cancel.is_set():
         raise DownloadCancelled()
@@ -319,20 +356,20 @@ def download_archive(url, dest, progress=None, cancel=None,
         progress(done, total)
 
     if threads and threads > 1:
-        total = _probe_total_size(url, user_agent)
+        total = _probe_total_size(url, user_agent, cookies)
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled()
         if total and total >= MIN_PARALLEL_SIZE:
             try:
                 return _download_parallel(url, dest, total, emit, cancel,
-                                          user_agent, threads)
+                                          user_agent, threads, cookies)
             except DownloadCancelled:
                 raise
             except Exception:
                 _remove_path(dest)
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelled()
-    return _download_single(url, dest, emit, cancel, user_agent)
+    return _download_single(url, dest, emit, cancel, user_agent, cookies)
 
 
 def _entry_parts(entry):
@@ -386,9 +423,16 @@ def download_archives(entries, dest_paths, progress=None, cancel=None,
         if not url:
             raise OSError("分卷下载直链为空")
 
+    prepared = []
+    for url, index, name, hint in parts:
+        final_url, cookies = _prepare_download(url, user_agent)
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled()
+        prepared.append((final_url, cookies, index, name, hint))
+
     total_sizes = []
-    for url, _index, _name, hint in parts:
-        probed = _probe_total_size(url, user_agent)
+    for url, cookies, _index, _name, hint in prepared:
+        probed = _probe_total_size(url, user_agent, cookies)
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled()
         total_sizes.append(int(probed) if probed else _parse_size(hint))
@@ -401,7 +445,8 @@ def download_archives(entries, dest_paths, progress=None, cancel=None,
     peak_done = 0
     peak_total = supplied_total
 
-    for i, ((url, _index, _name, _hint), dest) in enumerate(zip(parts, paths)):
+    for i, ((url, cookies, _index, _name, _hint), dest) in enumerate(
+            zip(prepared, paths)):
         base_done = completed
 
         def on_piece(done, total, i=i, base_done=base_done):
@@ -424,7 +469,7 @@ def download_archives(entries, dest_paths, progress=None, cancel=None,
                 progress(cur, total_now)
 
         downloaded = download_archive(url, dest, on_piece, cancel,
-                                      user_agent, threads)
+                                      user_agent, threads, cookies)
         completed += int(downloaded or 0)
 
     if progress is not None:
