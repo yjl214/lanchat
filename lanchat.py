@@ -29,7 +29,46 @@ _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 TOAST_MS = 4200          # Toast 自动消失时间（毫秒）
 MAX_TOASTS = 4           # 同屏最多同时显示的 Toast 数
 MAX_NOTIFICATIONS = 100  # 通知中心最多保留的条数
-NOTIF_PANEL_MAX_H = 280  # 通知面板列表区域最大高度（像素）
+NOTIF_PANEL_MAX_H = 280  # 通知面板列表区域最大高度（逻辑像素）
+
+# ============================== DPI 缩放适配 ==============================
+# Windows 高分屏下 Tk 只会按 DPI 放大字体，不会放大窗口 / 边距 / 控件宽高
+# 等像素尺寸，导致窗口偏小、控件巨大而无法操作。
+# 这里按 DPI 倍率统一换算所有固定像素值，使布局与字体同步缩放。
+UI_SCALE = 1.0
+MAX_UI_SCALE = 3.0
+
+
+def detect_ui_scale(root):
+    """根据 Tk 报告的实际 DPI 计算界面缩放倍率（96 DPI = 1.0 倍）。"""
+    try:
+        dpi = float(root.winfo_fpixels("1i"))
+    except (tk.TclError, ValueError, AttributeError):
+        return 1.0
+    if dpi <= 0:
+        return 1.0
+    return max(1.0, min(dpi / 96.0, MAX_UI_SCALE))
+
+
+def px(value):
+    """把界面逻辑像素换算为当前 DPI 下的实际像素。"""
+    return int(round(value * UI_SCALE))
+
+
+def fit_window_size(root, width, height, min_width, min_height):
+    """按缩放倍率换算窗口与最小尺寸，并限制在当前屏幕可用范围内。"""
+    w, h = px(width), px(height)
+    try:
+        screen_w = int(root.winfo_screenwidth())
+        screen_h = int(root.winfo_screenheight())
+    except (tk.TclError, AttributeError):
+        screen_w = screen_h = 0
+    if screen_w > 0 and screen_h > 0:
+        w = min(w, max(1, screen_w - px(48)))
+        h = min(h, max(1, screen_h - px(96)))
+    min_w = min(px(min_width), w)
+    min_h = min(px(min_height), h)
+    return w, h, min_w, min_h
 
 
 def base_dir():
@@ -187,12 +226,14 @@ class ChatApp:
 
     # ============================ UI 构建 ============================
     def _build_ui(self):
-        self.root.geometry("1080x680")
+        win_w, win_h, min_w, min_h = fit_window_size(
+            self.root, 1080, 680, 860, 540)
+        self.root.geometry(f"{win_w}x{win_h}")
         self.root.configure(bg="#f5f5f5")
-        self.root.minsize(860, 540)
+        self.root.minsize(min_w, min_h)
 
         # ---------- 左侧 ----------
-        left = tk.Frame(self.root, width=230, bg="#ededed")
+        left = tk.Frame(self.root, width=px(230), bg="#ededed")
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
 
@@ -200,40 +241,40 @@ class ChatApp:
         top.pack(fill="x")
         self.my_label = tk.Label(top, text=f"我：{self.node.nick}", anchor="w",
                                  font=(FONT, 11, "bold"), bg="#dfdfdf",
-                                 fg="#333", padx=12, pady=10)
+                                 fg="#333", padx=px(12), pady=px(10))
         self.my_label.pack(fill="x")
 
         # ---------- 工具箱（新增） ----------
         toolbox = tk.Frame(left, bg="#ededed")
-        toolbox.pack(fill="x", padx=8, pady=(8, 4))
+        toolbox.pack(fill="x", padx=px(8), pady=(px(8), px(4)))
 
         tk.Label(toolbox, text="工具箱", anchor="w", font=(FONT, 9, "bold"),
-                 bg="#ededed", fg="#666").pack(fill="x", pady=(0, 4))
+                 bg="#ededed", fg="#666").pack(fill="x", pady=(0, px(4)))
 
         self.cs_btn = tk.Button(toolbox, text="启动 CS", command=self._launch_cs,
                                 font=(FONT, 10, "bold"), bg="#4a90e2", fg="white",
                                 activebackground="#3a7ac9", activeforeground="white",
-                                relief="flat", cursor="hand2", pady=5)
-        self.cs_btn.pack(fill="x", pady=2)
+                                relief="flat", cursor="hand2", pady=px(5))
+        self.cs_btn.pack(fill="x", pady=px(2))
 
         self.cs_path_label = tk.Label(toolbox, text=self._cs_path_hint(), anchor="w",
                                       font=(FONT, 8), bg="#ededed", fg="#888",
-                                      wraplength=214, justify="left")
-        self.cs_path_label.pack(fill="x", pady=(0, 4))
+                                      wraplength=px(214), justify="left")
+        self.cs_path_label.pack(fill="x", pady=(0, px(4)))
 
         self.cs_download_btn = tk.Button(
             toolbox, text="取消下载", command=self._cancel_cs_download,
             font=(FONT, 9), bg="#e5e5e5", fg="#333",
-            activebackground="#d5d5d5", relief="flat", cursor="hand2", pady=2)
+            activebackground="#d5d5d5", relief="flat", cursor="hand2", pady=px(2))
 
         self.kill_btn = tk.Button(toolbox, text="关闭极域", command=self._kill_studentmain,
                                   font=(FONT, 10, "bold"), bg="#e94b3c", fg="white",
                                   activebackground="#c93a2c", activeforeground="white",
-                                  relief="flat", cursor="hand2", pady=5)
-        self.kill_btn.pack(fill="x", pady=2)
+                                  relief="flat", cursor="hand2", pady=px(5))
+        self.kill_btn.pack(fill="x", pady=px(2))
 
-        self.list_sep = tk.Frame(left, height=1, bg="#d5d5d5")
-        self.list_sep.pack(fill="x", padx=8, pady=(6, 4))
+        self.list_sep = tk.Frame(left, height=px(1), bg="#d5d5d5")
+        self.list_sep.pack(fill="x", padx=px(8), pady=(px(6), px(4)))
 
         # ---------- 会话/局域网用户列表（占满左侧剩余空间） ----------
         wrap = tk.Frame(left, bg="#ededed")
@@ -259,17 +300,17 @@ class ChatApp:
 
         self.title_label = tk.Label(header, text="群聊（所有人）", anchor="w",
                                     font=(FONT, 12, "bold"), bg="#ffffff",
-                                    fg="#222", padx=16, pady=10)
+                                    fg="#222", padx=px(16), pady=px(10))
         self.title_label.pack(side="left", fill="x", expand=True)
 
         self.notify_btn = tk.Button(
             header, text="🔔 通知", command=self._toggle_notifications,
             font=(FONT, 9), bg="#ffffff", fg="#555555",
             activebackground="#f0f0f0", activeforeground="#333333",
-            relief="flat", cursor="hand2", padx=10, pady=4, bd=0)
-        self.notify_btn.pack(side="right", padx=(0, 12), pady=4)
+            relief="flat", cursor="hand2", padx=px(10), pady=px(4), bd=0)
+        self.notify_btn.pack(side="right", padx=(0, px(12)), pady=px(4))
 
-        self.bottom = tk.Frame(right, bg="#ffffff", height=88)
+        self.bottom = tk.Frame(right, bg="#ffffff", height=px(88))
         self.bottom.pack(side="bottom", fill="x")
         self.bottom.pack_propagate(False)
 
@@ -277,20 +318,21 @@ class ChatApp:
                                   font=(FONT, 11), bg="#07c160", fg="white",
                                   activebackground="#06a94f", relief="flat",
                                   width=8, cursor="hand2")
-        self.send_btn.pack(side="right", padx=(0, 12), pady=8)
+        self.send_btn.pack(side="right", padx=(0, px(12)), pady=px(8))
 
         self.input_box = tk.Text(self.bottom, height=2, font=(FONT, 11),
                                  relief="flat", bg="#ffffff", fg="#000000",
-                                 padx=10, pady=8, wrap="word",
+                                 padx=px(10), pady=px(8), wrap="word",
                                  insertbackground="black")
-        self.input_box.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=8)
+        self.input_box.pack(side="left", fill="both", expand=True,
+                            padx=(px(10), px(6)), pady=px(8))
         self.input_box.bind("<Return>", self._on_enter)
         self.input_box.bind("<Shift-Return>", self._on_shift_enter)
 
         self.chat_area = scrolledtext.ScrolledText(
             right, state="disabled", wrap="word", font=(FONT, 11),
-            bg="#f7f7f7", relief="flat", padx=16, pady=10,
-            spacing1=2, spacing3=3, height=6)
+            bg="#f7f7f7", relief="flat", padx=px(16), pady=px(10),
+            spacing1=px(2), spacing3=px(3), height=6)
         self.chat_area.pack(side="top", fill="both", expand=True)
         self.chat_area.tag_configure("meta", foreground="#8a8a8a", font=(FONT, 9))
         self.chat_area.tag_configure("me", foreground="#1a7f37", font=(FONT, 11))
@@ -298,7 +340,7 @@ class ChatApp:
         self.chat_area.tag_configure("sys", foreground="#b45309", font=(FONT, 9))
 
         self.toast_container = tk.Frame(right, bg="#f7f7f7")
-        self.toast_container.place(relx=1.0, x=-14, y=58, anchor="ne")
+        self.toast_container.place(relx=1.0, x=-px(14), y=px(58), anchor="ne")
         self._build_notification_panel(right)
         self._update_notify_btn()
         self.root.bind("<Button-1>", self._maybe_close_notifications, add="+")
@@ -405,11 +447,11 @@ class ChatApp:
             if active:
                 btn.configure(text="取消下载", command=self._cancel_cs_download)
                 if not btn.winfo_manager():
-                    btn.pack(fill="x", pady=(0, 4), before=self.kill_btn)
+                    btn.pack(fill="x", pady=(0, px(4)), before=self.kill_btn)
             elif state in ("failed", "cancelled"):
                 btn.configure(text="重试下载", command=self._retry_cs_download)
                 if not btn.winfo_manager():
-                    btn.pack(fill="x", pady=(0, 4), before=self.kill_btn)
+                    btn.pack(fill="x", pady=(0, px(4)), before=self.kill_btn)
             elif btn.winfo_manager():
                 btn.pack_forget()
         except (tk.TclError, AttributeError):
@@ -511,7 +553,8 @@ class ChatApp:
         self._conv_labels = {}
 
         self._add_item(GROUP_CONV, "群聊（所有人）", "👥", online=True)
-        tk.Frame(self.list_frame, height=1, bg="#d5d5d5").pack(fill="x", padx=10, pady=4)
+        tk.Frame(self.list_frame, height=px(1), bg="#d5d5d5").pack(
+            fill="x", padx=px(10), pady=px(4))
 
         online_peers = sorted([p for p in self.peers.values() if p.get("online")],
                               key=lambda p: p["nick"])
@@ -521,7 +564,7 @@ class ChatApp:
         if not online_peers and not offline_peers:
             tk.Label(self.list_frame, text="（暂无其他用户）", anchor="w",
                      font=(FONT, 9), bg="#ededed", fg="#999",
-                     padx=12, pady=8).pack(fill="x")
+                     padx=px(12), pady=px(8)).pack(fill="x")
             return
 
         for p in online_peers:
@@ -529,8 +572,8 @@ class ChatApp:
 
         if offline_peers:
             if online_peers:
-                tk.Frame(self.list_frame, height=1, bg="#d5d5d5").pack(
-                    fill="x", padx=10, pady=3)
+                tk.Frame(self.list_frame, height=px(1), bg="#d5d5d5").pack(
+                    fill="x", padx=px(10), pady=px(3))
             for p in offline_peers:
                 self._add_item(p["nick"], p["nick"], "○", online=False)
 
@@ -543,8 +586,8 @@ class ChatApp:
             label_text += "（离线）"
         lbl = tk.Label(self.list_frame, text=label_text, anchor="w",
                        bg=bg, fg=fg, font=(FONT, 11),
-                       padx=12, pady=9, cursor="hand2")
-        lbl.pack(fill="x", padx=4, pady=1)
+                       padx=px(12), pady=px(9), cursor="hand2")
+        lbl.pack(fill="x", padx=px(4), pady=px(1))
         self._conv_labels[conv_id] = lbl
         setattr(lbl, "_is_online", online)
         lbl.bind("<Button-1>", lambda e, c=conv_id: self.open_conversation(c))
@@ -783,22 +826,22 @@ class ChatApp:
     def _build_notification_panel(self, parent):
         self.notif_panel = tk.Frame(parent, bg="#ffffff",
                                     highlightbackground="#d0d0d0",
-                                    highlightthickness=1)
+                                    highlightthickness=px(1))
         top = tk.Frame(self.notif_panel, bg="#ffffff")
         top.pack(fill="x")
         tk.Label(top, text="通知中心", anchor="w", font=(FONT, 10, "bold"),
-                 bg="#ffffff", fg="#333333", padx=10, pady=6).pack(side="left")
+                 bg="#ffffff", fg="#333333", padx=px(10), pady=px(6)).pack(side="left")
         tk.Button(top, text="全部清除", command=self._clear_notifications,
                   font=(FONT, 8), bg="#f2f2f2", fg="#555555",
                   activebackground="#e5e5e5", activeforeground="#333333",
-                  relief="flat", cursor="hand2", padx=8, pady=2,
-                  bd=0).pack(side="right", padx=8, pady=4)
-        tk.Frame(self.notif_panel, height=1, bg="#e2e2e2").pack(fill="x")
+                  relief="flat", cursor="hand2", padx=px(8), pady=px(2),
+                  bd=0).pack(side="right", padx=px(8), pady=px(4))
+        tk.Frame(self.notif_panel, height=px(1), bg="#e2e2e2").pack(fill="x")
 
         body = tk.Frame(self.notif_panel, bg="#ffffff")
         body.pack(fill="both", expand=True)
         self.notif_canvas = tk.Canvas(body, bg="#ffffff", highlightthickness=0,
-                                      width=320, height=44)
+                                      width=px(320), height=px(44))
         self.notif_scroll = tk.Scrollbar(body, orient="vertical",
                                          command=self.notif_canvas.yview)
         self.notif_canvas.configure(yscrollcommand=self.notif_scroll.set)
@@ -860,7 +903,7 @@ class ChatApp:
         self._update_notify_btn()
         self._render_notifications()
         try:
-            self.notif_panel.place(relx=1.0, x=-12, y=52, anchor="ne")
+            self.notif_panel.place(relx=1.0, x=-px(12), y=px(52), anchor="ne")
             self.notif_panel.lift()
         except tk.TclError:
             pass
@@ -911,7 +954,7 @@ class ChatApp:
             if not self._notifications:
                 tk.Label(self._notif_inner, text="暂无通知", anchor="w",
                          font=(FONT, 9), bg="#ffffff", fg="#999999",
-                         padx=12, pady=14).pack(fill="x")
+                         padx=px(12), pady=px(14)).pack(fill="x")
             else:
                 for n in reversed(self._notifications):
                     self._build_notification_row(n)
@@ -919,7 +962,7 @@ class ChatApp:
             self.root.update_idletasks()
             need = self._notif_inner.winfo_reqheight()
             self.notif_canvas.configure(
-                height=min(max(need, 44), NOTIF_PANEL_MAX_H),
+                height=min(max(need, px(44)), px(NOTIF_PANEL_MAX_H)),
                 scrollregion=self.notif_canvas.bbox("all"))
             self.notif_canvas.yview_moveto(0.0)
             self._bind_notif_wheel(self._notif_inner)
@@ -932,16 +975,16 @@ class ChatApp:
         tstr = time.strftime("%H:%M:%S", time.localtime(n["ts"]))
         lbl = tk.Label(row, text=f"{tstr}\n{n['text']}", anchor="w",
                        justify="left", font=(FONT, 9), bg="#ffffff",
-                       fg="#333333", wraplength=260, padx=10, pady=6)
+                       fg="#333333", wraplength=px(260), padx=px(10), pady=px(6))
         lbl.pack(side="left", fill="x", expand=True)
         tk.Button(row, text="×",
                   command=lambda i=n["id"]: self._dismiss_notification(i),
                   font=(FONT, 10, "bold"), bg="#ffffff", fg="#999999",
                   activebackground="#f2f2f2", activeforeground="#333333",
                   relief="flat", bd=0, cursor="hand2", width=2).pack(
-            side="right", anchor="n", padx=(0, 6), pady=4)
-        tk.Frame(self._notif_inner, height=1, bg="#ededed").pack(
-            fill="x", padx=8)
+            side="right", anchor="n", padx=(0, px(6)), pady=px(4))
+        tk.Frame(self._notif_inner, height=px(1), bg="#ededed").pack(
+            fill="x", padx=px(8))
 
     def _bind_notif_wheel(self, widget):
         try:
@@ -976,9 +1019,9 @@ class ChatApp:
             frame = tk.Frame(self.toast_container, bg="#303030")
             lbl = tk.Label(frame, text=text, bg="#303030", fg="#ffffff",
                            font=(FONT, 9), justify="left", anchor="w",
-                           wraplength=320, padx=12, pady=8)
+                           wraplength=px(320), padx=px(12), pady=px(8))
             lbl.pack(fill="x")
-            frame.pack(fill="x", pady=4)
+            frame.pack(fill="x", pady=px(4))
             for w in (frame, lbl):
                 w.bind("<Button-1>",
                        lambda e, f=frame: self._dismiss_toast(f))
@@ -1205,7 +1248,8 @@ def ask_nickname_in_root(root):
     for w in root.winfo_children():
         w.destroy()
     root.title("局域网聊天工具")
-    root.geometry("400x220")
+    win_w, win_h, _min_w, _min_h = fit_window_size(root, 400, 220, 400, 220)
+    root.geometry(f"{win_w}x{win_h}")
     root.resizable(False, False)
     root.configure(bg="#f7f7f7")
 
@@ -1213,12 +1257,12 @@ def ask_nickname_in_root(root):
     done_var = tk.BooleanVar(root, False)
 
     tk.Label(root, text="请输入你的昵称", font=(FONT, 13, "bold"),
-             bg="#f7f7f7", fg="#222").pack(pady=(26, 12))
+             bg="#f7f7f7", fg="#222").pack(pady=(px(26), px(12)))
 
     var = tk.StringVar(value=default_nick())
     entry = tk.Entry(root, textvariable=var, font=(FONT, 12),
                      justify="center", relief="flat", bg="#ffffff")
-    entry.pack(padx=40, fill="x", ipady=7)
+    entry.pack(padx=px(40), fill="x", ipady=px(7))
     entry.focus_set()
     entry.select_range(0, "end")
 
@@ -1232,7 +1276,7 @@ def ask_nickname_in_root(root):
 
     tk.Button(root, text="进入聊天", command=submit, font=(FONT, 11),
               bg="#07c160", fg="white", relief="flat", width=14,
-              cursor="hand2").pack(pady=18)
+              cursor="hand2").pack(pady=px(18))
     root.bind("<Return>", submit)
 
     def on_close():
@@ -1254,6 +1298,7 @@ def ask_nickname_in_root(root):
 
 
 def main():
+    global UI_SCALE
     if sys.platform == "win32":
         try:
             import ctypes
@@ -1273,6 +1318,8 @@ def main():
         except Exception:
             print(f"Tk 初始化失败：{e}")
         return
+
+    UI_SCALE = detect_ui_scale(root)
 
     downloader = CSDownloader(
         BASE_DIR,
