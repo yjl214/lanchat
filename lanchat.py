@@ -26,6 +26,10 @@ from lanchat_network import ChatNode, HistoryStore
 APP_MAGIC = "LANCHAT-V5"
 GROUP_CONV = "__group__"
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+TOAST_MS = 4200          # Toast 自动消失时间（毫秒）
+MAX_TOASTS = 4           # 同屏最多同时显示的 Toast 数
+MAX_NOTIFICATIONS = 100  # 通知中心最多保留的条数
+NOTIF_PANEL_MAX_H = 280  # 通知面板列表区域最大高度（像素）
 
 
 def base_dir():
@@ -56,8 +60,6 @@ peer_timeout = 15.0
 font = "Microsoft YaHei UI"
 # 每个会话最多保留的历史消息条数
 max_history = 1000
-# 左下提示最多显示的行数，避免挤压用户列表
-hint_max_lines = 8
 
 [cs]
 # 内置 CS1.6 安装包的 7z 直链（http/https）；填写后优先使用，忽略下方蓝奏云分享配置
@@ -100,7 +102,6 @@ try:
     PEER_TIMEOUT = float(_config["network"]["peer_timeout"])
     FONT = str(_config["ui"]["font"])
     MAX_HISTORY = int(_config["ui"]["max_history"])
-    HINT_MAX_LINES = int(_config["ui"]["hint_max_lines"])
     _cs_config = _config.get("cs", {}) or {}
     CS_ARCHIVE_URL = str(_cs_config.get("archive_url", "") or "")
     _share_url_raw = str(_cs_config.get("share_url", "") or "").strip()
@@ -165,9 +166,10 @@ class ChatApp:
         self._conv_labels = {}
         self._topmost_after_id = None
 
-        self._notice_text = ""
-        self._discovery_hint = ""
-        self._download_hint = ""
+        self._notifications = []
+        self._notif_seq = 0
+        self._notif_panel_open = False
+        self._toasts = []
         self._cs_status_key = None
         self._cs_last_state = "idle"
         self._closing = False
@@ -230,16 +232,10 @@ class ChatApp:
                                   relief="flat", cursor="hand2", pady=5)
         self.kill_btn.pack(fill="x", pady=2)
 
-        self.hint_sep = tk.Frame(left, height=1, bg="#d5d5d5")
-        self.hint_sep.pack(fill="x", padx=8, pady=(6, 4))
+        self.list_sep = tk.Frame(left, height=1, bg="#d5d5d5")
+        self.list_sep.pack(fill="x", padx=8, pady=(6, 4))
 
-        # ---------- 左下提示（先于列表 pack：空间不足时收缩列表，保证提示完整可见） ----------
-        self.hint_label = tk.Label(left, text="", anchor="w", justify="left",
-                                   font=(FONT, 9), bg="#ededed", fg="#c0392b",
-                                   wraplength=210, padx=10, pady=6)
-        self.hint_label.pack(fill="x", side="bottom")
-
-        # ---------- 会话列表 ----------
+        # ---------- 会话/局域网用户列表（占满左侧剩余空间） ----------
         wrap = tk.Frame(left, bg="#ededed")
         wrap.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(wrap, bg="#ededed", highlightthickness=0)
@@ -258,10 +254,20 @@ class ChatApp:
         right = tk.Frame(self.root, bg="#f7f7f7")
         right.pack(side="left", fill="both", expand=True)
 
-        self.title_label = tk.Label(right, text="群聊（所有人）", anchor="w",
+        header = tk.Frame(right, bg="#ffffff")
+        header.pack(side="top", fill="x")
+
+        self.title_label = tk.Label(header, text="群聊（所有人）", anchor="w",
                                     font=(FONT, 12, "bold"), bg="#ffffff",
                                     fg="#222", padx=16, pady=10)
-        self.title_label.pack(side="top", fill="x")
+        self.title_label.pack(side="left", fill="x", expand=True)
+
+        self.notify_btn = tk.Button(
+            header, text="🔔 通知", command=self._toggle_notifications,
+            font=(FONT, 9), bg="#ffffff", fg="#555555",
+            activebackground="#f0f0f0", activeforeground="#333333",
+            relief="flat", cursor="hand2", padx=10, pady=4, bd=0)
+        self.notify_btn.pack(side="right", padx=(0, 12), pady=4)
 
         self.bottom = tk.Frame(right, bg="#ffffff", height=88)
         self.bottom.pack(side="bottom", fill="x")
@@ -290,6 +296,12 @@ class ChatApp:
         self.chat_area.tag_configure("me", foreground="#1a7f37", font=(FONT, 11))
         self.chat_area.tag_configure("peer", foreground="#1f4e9c", font=(FONT, 11))
         self.chat_area.tag_configure("sys", foreground="#b45309", font=(FONT, 9))
+
+        self.toast_container = tk.Frame(right, bg="#f7f7f7")
+        self.toast_container.place(relx=1.0, x=-14, y=58, anchor="ne")
+        self._build_notification_panel(right)
+        self._update_notify_btn()
+        self.root.bind("<Button-1>", self._maybe_close_notifications, add="+")
 
         self._refresh_user_list()
         self.root.after(200, lambda: self.input_box.focus_set())
@@ -403,17 +415,16 @@ class ChatApp:
         except (tk.TclError, AttributeError):
             pass
 
-        hint = self._describe_download_hint(st)
-        self._set_download_hint(hint)
-
-        if not initial and prev_state != "done" and state == "done":
-            self._show_notice("✅ 内置 CS1.6 下载完成，可以启动了")
-
-    def _set_download_hint(self, text):
-        if text == self._download_hint:
-            return
-        self._download_hint = text
-        self._refresh_hint()
+        if initial:
+            if state == "failed":
+                self._show_notice(self._describe_download_hint(st))
+        elif state != prev_state:
+            if state == "done":
+                self._show_notice("✅ 内置 CS1.6 下载完成，可以启动了")
+            elif state == "extracting":
+                self._show_notice("⏳ 内置 CS1.6：下载完成，正在解压…")
+            elif state in ("failed", "cancelled"):
+                self._show_notice(self._describe_download_hint(st))
 
     def _cancel_cs_download(self):
         if self.downloader.is_active():
@@ -711,10 +722,6 @@ class ChatApp:
                 self.title_label.configure(text=self.current_conv)
             else:
                 self.title_label.configure(text=self.current_conv + "（离线）")
-        if snapshot:
-            self._discovery_hint = ""
-            self._notice_text = ""
-            self._refresh_hint()
 
     def _on_private(self, msg):
         nick = str(msg.get("from_nick") or "未知")[:32]
@@ -772,38 +779,241 @@ class ChatApp:
             return
         self._set_status(mid, "✗ " + (result.get("error") or "发送失败"), conv)
 
+    # ============================ 通知中心 / Toast ============================
+    def _build_notification_panel(self, parent):
+        self.notif_panel = tk.Frame(parent, bg="#ffffff",
+                                    highlightbackground="#d0d0d0",
+                                    highlightthickness=1)
+        top = tk.Frame(self.notif_panel, bg="#ffffff")
+        top.pack(fill="x")
+        tk.Label(top, text="通知中心", anchor="w", font=(FONT, 10, "bold"),
+                 bg="#ffffff", fg="#333333", padx=10, pady=6).pack(side="left")
+        tk.Button(top, text="全部清除", command=self._clear_notifications,
+                  font=(FONT, 8), bg="#f2f2f2", fg="#555555",
+                  activebackground="#e5e5e5", activeforeground="#333333",
+                  relief="flat", cursor="hand2", padx=8, pady=2,
+                  bd=0).pack(side="right", padx=8, pady=4)
+        tk.Frame(self.notif_panel, height=1, bg="#e2e2e2").pack(fill="x")
+
+        body = tk.Frame(self.notif_panel, bg="#ffffff")
+        body.pack(fill="both", expand=True)
+        self.notif_canvas = tk.Canvas(body, bg="#ffffff", highlightthickness=0,
+                                      width=320, height=44)
+        self.notif_scroll = tk.Scrollbar(body, orient="vertical",
+                                         command=self.notif_canvas.yview)
+        self.notif_canvas.configure(yscrollcommand=self.notif_scroll.set)
+        self.notif_scroll.pack(side="right", fill="y")
+        self.notif_canvas.pack(side="left", fill="both", expand=True)
+        self._notif_inner = tk.Frame(self.notif_canvas, bg="#ffffff")
+        self._notif_win = self.notif_canvas.create_window(
+            (0, 0), window=self._notif_inner, anchor="nw")
+        self.notif_canvas.bind(
+            "<Configure>",
+            lambda e: self.notif_canvas.itemconfig(self._notif_win,
+                                                   width=e.width))
+
     def _show_notice(self, text):
-        self._notice_text = text
-        self._refresh_hint()
+        """新增一条通知：右上角短暂弹出 Toast，同时保留在通知中心"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        self._notif_seq += 1
+        self._notifications.append({
+            "id": self._notif_seq,
+            "text": text,
+            "ts": time.time(),
+            "read": self._notif_panel_open,
+        })
+        if len(self._notifications) > MAX_NOTIFICATIONS:
+            del self._notifications[:len(self._notifications)
+                                     - MAX_NOTIFICATIONS]
+        self._update_notify_btn()
+        if self._notif_panel_open:
+            self._render_notifications()
+        else:
+            self._show_toast(text)
 
-    def _refresh_hint(self):
-        parts = [p for p in (self._download_hint, self._discovery_hint,
-                             self._notice_text) if p]
-        self._set_hint("\n".join(parts))
+    def _unread_count(self):
+        return sum(1 for n in self._notifications if not n["read"])
 
-    def _set_hint(self, text):
-        """设置左下提示：超过 HINT_MAX_LINES 行时封顶，避免挤压用户列表或越出窗口底部"""
-        lbl = self.hint_label
-        lbl.configure(text=text, height=0)
+    def _update_notify_btn(self):
+        try:
+            unread = self._unread_count()
+            if unread:
+                self.notify_btn.configure(text=f"🔔 通知 ({unread})",
+                                          fg="#d35400")
+            else:
+                self.notify_btn.configure(text="🔔 通知", fg="#555555")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _toggle_notifications(self):
+        if self._notif_panel_open:
+            self._close_notifications()
+        else:
+            self._open_notifications()
+
+    def _open_notifications(self):
+        self._notif_panel_open = True
+        for n in self._notifications:
+            n["read"] = True
+        self._update_notify_btn()
+        self._render_notifications()
+        try:
+            self.notif_panel.place(relx=1.0, x=-12, y=52, anchor="ne")
+            self.notif_panel.lift()
+        except tk.TclError:
+            pass
+
+    def _close_notifications(self):
+        self._notif_panel_open = False
+        try:
+            self.notif_panel.place_forget()
+        except tk.TclError:
+            pass
+
+    def _maybe_close_notifications(self, event):
+        if not self._notif_panel_open:
+            return
+        widget = getattr(event, "widget", None)
+        if widget is not None:
+            for target in (self.notif_panel, self.notify_btn):
+                if self._is_descendant(widget, target):
+                    return
+        self._close_notifications()
+
+    @staticmethod
+    def _is_descendant(widget, ancestor):
+        w = widget
+        while w is not None:
+            if w is ancestor:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def _dismiss_notification(self, notif_id):
+        self._notifications = [n for n in self._notifications
+                               if n["id"] != notif_id]
+        self._render_notifications()
+        self._update_notify_btn()
+
+    def _clear_notifications(self):
+        self._notifications = []
+        self._render_notifications()
+        self._update_notify_btn()
+        for frame, _text, _after in list(self._toasts):
+            self._dismiss_toast(frame)
+
+    def _render_notifications(self):
+        try:
+            for w in self._notif_inner.winfo_children():
+                w.destroy()
+            if not self._notifications:
+                tk.Label(self._notif_inner, text="暂无通知", anchor="w",
+                         font=(FONT, 9), bg="#ffffff", fg="#999999",
+                         padx=12, pady=14).pack(fill="x")
+            else:
+                for n in reversed(self._notifications):
+                    self._build_notification_row(n)
+            self._notif_inner.update_idletasks()
+            self.root.update_idletasks()
+            need = self._notif_inner.winfo_reqheight()
+            self.notif_canvas.configure(
+                height=min(max(need, 44), NOTIF_PANEL_MAX_H),
+                scrollregion=self.notif_canvas.bbox("all"))
+            self.notif_canvas.yview_moveto(0.0)
+            self._bind_notif_wheel(self._notif_inner)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _build_notification_row(self, n):
+        row = tk.Frame(self._notif_inner, bg="#ffffff")
+        row.pack(fill="x")
+        tstr = time.strftime("%H:%M:%S", time.localtime(n["ts"]))
+        lbl = tk.Label(row, text=f"{tstr}\n{n['text']}", anchor="w",
+                       justify="left", font=(FONT, 9), bg="#ffffff",
+                       fg="#333333", wraplength=260, padx=10, pady=6)
+        lbl.pack(side="left", fill="x", expand=True)
+        tk.Button(row, text="×",
+                  command=lambda i=n["id"]: self._dismiss_notification(i),
+                  font=(FONT, 10, "bold"), bg="#ffffff", fg="#999999",
+                  activebackground="#f2f2f2", activeforeground="#333333",
+                  relief="flat", bd=0, cursor="hand2", width=2).pack(
+            side="right", anchor="n", padx=(0, 6), pady=4)
+        tk.Frame(self._notif_inner, height=1, bg="#ededed").pack(
+            fill="x", padx=8)
+
+    def _bind_notif_wheel(self, widget):
+        try:
+            widget.bind("<MouseWheel>", self._on_notif_wheel, add="+")
+        except tk.TclError:
+            return
+        for child in widget.winfo_children():
+            self._bind_notif_wheel(child)
+
+    def _on_notif_wheel(self, event):
+        try:
+            delta = int(-event.delta / 120) or (-1 if event.delta > 0 else 1)
+            self.notif_canvas.yview_scroll(delta, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _show_toast(self, text):
+        if self._notif_panel_open:
+            return
+        text = str(text or "").strip()
         if not text:
             return
         try:
-            self.root.update_idletasks()
-            line = int(self.root.tk.call("font", "metrics", lbl.cget("font"), "-linespace"))
-            pad = 2 * int(lbl.cget("pady"))
-        except (tk.TclError, ValueError):
-            return
-        if line > 0 and lbl.winfo_reqheight() > HINT_MAX_LINES * line + pad:
-            lbl.configure(height=HINT_MAX_LINES)
+            if not self.toast_container.winfo_exists():
+                return
+            for _frame, existing, _after in list(self._toasts):
+                if existing == text:
+                    return
+            while len(self._toasts) >= MAX_TOASTS:
+                self._dismiss_toast(self._toasts[0][0])
+            frame = tk.Frame(self.toast_container, bg="#303030")
+            lbl = tk.Label(frame, text=text, bg="#303030", fg="#ffffff",
+                           font=(FONT, 9), justify="left", anchor="w",
+                           wraplength=320, padx=12, pady=8)
+            lbl.pack(fill="x")
+            frame.pack(fill="x", pady=4)
+            for w in (frame, lbl):
+                w.bind("<Button-1>",
+                       lambda e, f=frame: self._dismiss_toast(f))
+            after_id = self.root.after(
+                TOAST_MS, lambda f=frame: self._dismiss_toast(f))
+            self._toasts.append((frame, text, after_id))
+            self.toast_container.lift()
+        except tk.TclError:
+            pass
+
+    def _dismiss_toast(self, frame):
+        for i, (f, _text, after_id) in enumerate(list(self._toasts)):
+            if f is frame:
+                self._toasts.pop(i)
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                try:
+                    f.destroy()
+                except tk.TclError:
+                    pass
+                return
+        try:
+            frame.destroy()
+        except tk.TclError:
+            pass
 
     def _check_discovery_hint(self):
         if not self.peers:
-            self._discovery_hint = ("未发现其他用户。\n"
-                                    "请检查：\n"
-                                    "1. 是否与对方在同一局域网\n"
-                                    "2. Windows 防火墙是否允许本程序通信\n"
-                                    "3. 是否有多台机器在同一网段")
-            self._refresh_hint()
+            self._show_notice("未发现其他用户。\n"
+                              "请检查：\n"
+                              "1. 是否与对方在同一局域网\n"
+                              "2. Windows 防火墙是否允许本程序通信\n"
+                              "3. 是否有多台机器在同一网段")
 
     # ============================ 焦点 / 置顶 / 闪烁 ============================
     def _get_hwnd(self):
