@@ -228,6 +228,27 @@ jobs:
           echo "id=$RID" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
+      - name: Tune TCP (BBR) for slow cross-border upload
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          # GitHub 托管 runner 在海外，直连 Gitee 的上传容易受丢包影响而降速；
+          # 启用 BBR + 更大的 socket 缓冲，可提升高 RTT/丢包链路上的单连接吞吐。
+          # 任一调优失败都不阻塞后续上传。
+          sudo modprobe tcp_bbr 2>/dev/null || true
+          sudo sysctl -w net.core.default_qdisc=fq 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
+          sudo sysctl -w net.core.rmem_max=33554432 2>/dev/null || true
+          sudo sysctl -w net.core.wmem_max=33554432 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_rmem='4096 131072 33554432' 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_wmem='4096 131072 33554432' 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_mtu_probing=1 2>/dev/null || true
+          IFACE=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          echo "拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) / 网卡=${IFACE:-unknown}"
+
       - name: Upload lanchat.zip to Gitee Release (idempotent)
         if: steps.guard.outputs.ok == 'true'
         env:
