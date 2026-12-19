@@ -1,7 +1,7 @@
 # lanchat
 
 > [!CAUTION]
-> Codes by AI
+> Codes by AI  
 > 代码可能没有经过完全人工审查，慎重使用
 
 ## 主要功能

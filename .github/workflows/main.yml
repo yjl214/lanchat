@@ -78,12 +78,27 @@ jobs:
           path: lanchat.zip
           retention-days: 14
 
+      # 版本号后紧跟 -beta 时发 pre-release，如 1.2.0-beta、1.2.0-beta--gitee-fix
+      - name: Determine release type
+        id: release_type
+        if: startsWith(github.ref, 'refs/tags/') || inputs.build_tag != ''
+        shell: bash
+        env:
+          TAG: ${{ inputs.build_tag || github.ref_name }}
+        run: |
+          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+-beta ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # 打语义化版本 tag 或手动指定 build_tag 时发 Release
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/') || inputs.build_tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.build_tag || github.ref_name }}
+          prerelease: ${{ steps.release_type.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: lanchat.zip
         env:
@@ -129,8 +144,16 @@ jobs:
       - name: Resolve tag
         id: meta
         if: steps.guard.outputs.ok == 'true'
+        env:
+          TAG: ${{ inputs.build_tag || inputs.sync_tag || github.ref_name }}
         run: |
-          echo "tag=${{ inputs.build_tag || inputs.sync_tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # 与 build job 一致：版本号后紧跟 -beta 视为预览版
+          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+-beta ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Read GitHub Release & download lanchat.zip
         if: steps.guard.outputs.ok == 'true'
@@ -155,6 +178,7 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
+          TAG_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases"
           TAG_ENC=$(printf '%s' "$TAG" | jq -sRr @uri)
@@ -172,7 +196,13 @@ jobs:
 
           NAME=$(jq -r '.name // empty' gh_release.json)
           [ -n "$NAME" ] || NAME="$TAG"
-          PRERELEASE=$(jq -r '.isPrerelease // false' gh_release.json)
+          GH_PRERELEASE=$(jq -r '.isPrerelease // false' gh_release.json)
+          # 预览版判定：tag 符合 -beta 规则，或 GitHub Release 已标记为 prerelease
+          if [ "$TAG_PRERELEASE" = 'true' ] || [ "$GH_PRERELEASE" = 'true' ]; then
+            PRERELEASE=true
+          else
+            PRERELEASE=false
+          fi
 
           # 用 jq 组装 JSON：中文说明和换行不会被 curl -d 破坏
           # PATCH 是整体更新，tag_name / name / target_commitish 必须一起带上
@@ -196,6 +226,7 @@ jobs:
             echo "::error::Gitee Release 创建/更新失败"; exit 1;
           }
           echo "id=$RID" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Upload lanchat.zip to Gitee Release (idempotent)
         if: steps.guard.outputs.ok == 'true'
@@ -282,6 +313,7 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
+          EXPECT_PRERELEASE: ${{ steps.rel.outputs.prerelease }}
         run: |
           API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases"
           TAG_ENC=$(printf '%s' "$TAG" | jq -sRr @uri)
@@ -305,11 +337,17 @@ jobs:
             echo "::error::Gitee 上读不到 tag_name=$TAG 的 Release"; cat gitee_release.json; exit 1; }
           VER_ID=$(jq -r '.id' gitee_release.json)
 
+          # 3.1) 核对预览版标记与发布规则一致
+          PRE=$(jq -r '.prerelease // false' gitee_release.json)
+          if [ "$PRE" != "$EXPECT_PRERELEASE" ]; then
+            echo "::error::Gitee Release 预览版标记不一致：期望 prerelease=$EXPECT_PRERELEASE，实际 prerelease=$PRE"; cat gitee_release.json; exit 1;
+          fi
+
           # 4) 核对附件确实挂上了（上传响应可能为空 / 超 100MB 静默丢失）
           curl -fsS "$API/$VER_ID/attach_files?access_token=$GITEE_TOKEN" > gitee_assets.json
           jq -e 'map(select((.name // "") == "lanchat.zip")) | length > 0' gitee_assets.json > /dev/null || {
             echo "::error::Release 存在但没有 lanchat.zip 附件"; cat gitee_assets.json; exit 1; }
 
-          echo "✅ 已核实 tag=$TAG / release_id=$VER_ID / lanchat.zip 已挂载"
+          echo "✅ 已核实 tag=$TAG / release_id=$VER_ID / lanchat.zip 已挂载 / prerelease=$PRE"
           echo "仓库主页右侧「发行版」：https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}"
           echo "发行版列表：https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases"
