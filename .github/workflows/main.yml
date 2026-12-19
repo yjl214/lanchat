@@ -3,8 +3,11 @@ name: Build Windows
 on:
   push:
     branches: [main]
-    # 任意 x.y.z 开头的语义化版本 tag（如 1.2.3、1.2.3-beta）
-    tags: ['[0-9]+.[0-9]+.[0-9]+*']
+    # 任意 x.y.z 开头的语义化版本 tag（如 1.2.3、1.2.3-beta、1.2.3-feat/xxx）
+    # 注意：* 不匹配 /，名字里带 / 的 tag 必须用 ** 才能触发工作流
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+**'
+      - 'v[0-9]+.[0-9]+.[0-9]+**'
   # 网页/API 创建的 release/tag 不会触发 push 事件，需要单独监听 release
   release:
     types: [published]
@@ -14,6 +17,10 @@ on:
     inputs:
       sync_tag:
         description: '仅把某个已有 tag 的 Release 补同步到 Gitee（留空=正常构建）'
+        required: false
+        type: string
+      build_tag:
+        description: '重新构建并发布指定 tag（填已有 tag 名，如 1.2.3-feat/xxx；留空=不指定）'
         required: false
         type: string
 
@@ -29,12 +36,14 @@ env:
 
 jobs:
   build:
-    # 手动「补同步」时跳过 Windows 构建，直接复用 GitHub Release 里的 lanchat.zip
-    if: github.event_name != 'workflow_dispatch' || inputs.sync_tag == ''
+    # 普通构建 / 打 tag 发版 / 指定 build_tag 重建时执行；仅手动「补同步」时跳过构建
+    if: github.event_name != 'workflow_dispatch' || inputs.build_tag != '' || inputs.sync_tag == ''
     runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_tag || '' }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -69,11 +78,12 @@ jobs:
           path: lanchat.zip
           retention-days: 14
 
-      # 只有打语义化版本 tag 才发 Release
+      # 打语义化版本 tag 或手动指定 build_tag 时发 Release
       - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.build_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.build_tag || github.ref_name }}
           generate_release_notes: true
           files: lanchat.zip
         env:
@@ -85,11 +95,11 @@ jobs:
   # ─────────────────────────────────────────────────────────────
   sync-gitee:
     needs: build
-    # build 失败时不同步；补同步场景下 build 被跳过也要继续执行
-    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.sync_tag != '')) }}
+    # build 失败时不同步；补同步场景下 build 被跳过也要继续执行；build_tag 重建后同样同步
+    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && (inputs.sync_tag != '' || inputs.build_tag != ''))) }}
     runs-on: ubuntu-latest
     concurrency:
-      group: gitee-release-${{ inputs.sync_tag || github.ref_name }}
+      group: gitee-release-${{ inputs.build_tag || inputs.sync_tag || github.ref_name }}
       cancel-in-progress: false
 
     steps:
@@ -120,7 +130,7 @@ jobs:
         id: meta
         if: steps.guard.outputs.ok == 'true'
         run: |
-          echo "tag=${{ inputs.sync_tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+          echo "tag=${{ inputs.build_tag || inputs.sync_tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Read GitHub Release & download lanchat.zip
         if: steps.guard.outputs.ok == 'true'
