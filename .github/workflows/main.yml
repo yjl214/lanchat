@@ -25,6 +25,7 @@ env:
   GITEE_OWNER: 'baiyangw214'       # Gitee 用户名/组织名
   GITEE_REPO: 'lanchat'            # Gitee 仓库名
   GITEE_BRANCH: 'master'           # Gitee 默认分支；同名 tag 不存在时基于它创建
+  GITEE_STALL_SECONDS: '180'       # 上传速率持续 0 KB/s 多少秒后判定失败（正整数）
 
 jobs:
   build:
@@ -103,6 +104,14 @@ jobs:
           fi
           if [ "$GITEE_OWNER" = 'your-gitee-name' ]; then
             echo "::error::main.yml 顶层 env 的 GITEE_OWNER 仍是占位符 your-gitee-name，同步会打到一个不存在的空间"
+            exit 1
+          fi
+          STALL_CHECK="${GITEE_STALL_SECONDS:-}"
+          case "$STALL_CHECK" in
+            ''|*[!0-9]*) STALL_CHECK=0 ;;
+          esac
+          if [ "$STALL_CHECK" -le 0 ]; then
+            echo "::error::main.yml 顶层 env 的 GITEE_STALL_SECONDS 必须是正整数（当前值：'${GITEE_STALL_SECONDS:-}'）"
             exit 1
           fi
           echo "ok=true" >> "$GITHUB_OUTPUT"
@@ -192,7 +201,11 @@ jobs:
             echo "同名附件已存在，跳过上传（重跑安全）"
           else
             SIZE=$(stat -c%s assets/lanchat.zip)
-            STALL_LIMIT="$GITEE_STALL_SECONDS"
+            STALL_LIMIT="${GITEE_STALL_SECONDS:-180}"
+            case "$STALL_LIMIT" in
+              ''|*[!0-9]*) STALL_LIMIT=0 ;;
+            esac
+            [ "$STALL_LIMIT" -gt 0 ] 2>/dev/null || STALL_LIMIT=180
             TICK=10
             PROGRESS=upload_progress.log
             : > "$PROGRESS"
@@ -213,6 +226,11 @@ jobs:
             ZERO_SECS=0
             ELAPSED=0
             while kill -0 "$CURL_PID" 2>/dev/null; do
+              # curl 已退出（僵尸态）时立即结束采样，不再白等一个周期
+              STATE=$(ps -o stat= -p "$CURL_PID" 2>/dev/null | tr -d '[:space:]')
+              if [ -z "$STATE" ] || [ "${STATE#Z}" != "$STATE" ]; then
+                break
+              fi
               sleep "$TICK"
               ELAPSED=$((ELAPSED + TICK))
               PCT=$(tr '\r' '\n' < "$PROGRESS" | grep -oE '[0-9]+(\.[0-9]+)?%' | tail -1 | tr -d '%' || true)
