@@ -59,17 +59,21 @@ jobs:
       - name: Build with PyInstaller (spec)
         run: python -m PyInstaller lanchat.spec --noconfirm --clean
 
-      # config.toml 不纳入版本库，运行程序时若缺失会自动生成默认配置
-      - name: Generate default config.toml
-        run: python -c "import lanchat"
-
       - name: List dist output (debug)
         run: dir dist\
         shell: cmd
 
+      - name: Download 7zr.exe
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o 7zr.exe 'https://github.com/ip7z/7zip/releases/latest/download/7zr.exe'
+          if ($LASTEXITCODE -ne 0) { throw "7zr.exe 下载失败，curl 退出码 $LASTEXITCODE" }
+          if (-not (Test-Path '7zr.exe') -or (Get-Item '7zr.exe').Length -eq 0) { throw '7zr.exe 下载失败或文件为空' }
+          Write-Host "7zr.exe 下载完成（$((Get-Item '7zr.exe').Length) 字节）"
+
       - name: Package lanchat.zip (optimal compression)
         shell: pwsh
-        run: Compress-Archive -Path dist\lanchat.exe, config.toml -DestinationPath lanchat.zip -CompressionLevel Optimal -Force
+        run: Compress-Archive -Path dist\lanchat.exe, 7zr.exe -DestinationPath lanchat.zip -CompressionLevel Optimal -Force
 
       - name: Upload artifact (always)
         uses: actions/upload-artifact@v4
@@ -340,8 +344,19 @@ jobs:
           TAG_ENC=$(printf '%s' "$TAG" | jq -sRr @uri)
           REPO_API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
 
+          for attempt in $(seq 1 10); do
+            if curl -fsS "$REPO_API?access_token=$GITEE_TOKEN" > gitee_repo.json; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "::error::查询 Gitee 仓库信息失败，已重试 10 次"
+              exit 1
+            fi
+            echo "查询 Gitee 仓库信息失败，第 $attempt 次重试，等待 10 秒..."
+            sleep 10
+          done
+
           # 1) Gitee 仓库本身存在吗、默认分支是什么
-          curl -fsS "$REPO_API?access_token=$GITEE_TOKEN" > gitee_repo.json
           DEFAULT=$(jq -r '.default_branch // empty' gitee_repo.json)
           echo "Gitee 默认分支=$DEFAULT / 本工作流 GITEE_BRANCH=$GITEE_BRANCH"
           if [ -n "$DEFAULT" ] && [ "$DEFAULT" != "$GITEE_BRANCH" ]; then
@@ -353,9 +368,21 @@ jobs:
             || echo "::warning::匿名读不到该 Release：仓库可能是私有，或发行版未公开"
 
           # 3) 按 tag 读回 Release，核对 tag_name
-          curl -fsS "$API/tags/$TAG_ENC?access_token=$GITEE_TOKEN" > gitee_release.json
-          jq -e --arg t "$TAG" '.tag_name == $t' gitee_release.json > /dev/null || {
-            echo "::error::Gitee 上读不到 tag_name=$TAG 的 Release"; cat gitee_release.json; exit 1; }
+          RELEASE_OK=false
+          for attempt in $(seq 1 10); do
+            if curl -fsS "$API/tags/$TAG_ENC?access_token=$GITEE_TOKEN" > gitee_release.json \
+               && jq -e --arg t "$TAG" '.tag_name == $t' gitee_release.json > /dev/null; then
+              RELEASE_OK=true
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              break
+            fi
+            echo "Gitee 上暂未读到 tag_name=$TAG 的 Release，第 $attempt 次重试，等待 10 秒..."
+            sleep 10
+          done
+          [ "$RELEASE_OK" = "true" ] || {
+            echo "::error::Gitee 上读不到 tag_name=$TAG 的 Release，已重试 10 次"; cat gitee_release.json 2>/dev/null || true; exit 1; }
           VER_ID=$(jq -r '.id' gitee_release.json)
 
           # 3.1) 核对预览版标记与发布规则一致
@@ -365,9 +392,21 @@ jobs:
           fi
 
           # 4) 核对附件确实挂上了（上传响应可能为空 / 超 100MB 静默丢失）
-          curl -fsS "$API/$VER_ID/attach_files?access_token=$GITEE_TOKEN" > gitee_assets.json
-          jq -e 'map(select((.name // "") == "lanchat.zip")) | length > 0' gitee_assets.json > /dev/null || {
-            echo "::error::Release 存在但没有 lanchat.zip 附件"; cat gitee_assets.json; exit 1; }
+          ASSET_OK=false
+          for attempt in $(seq 1 10); do
+            if curl -fsS "$API/$VER_ID/attach_files?access_token=$GITEE_TOKEN" > gitee_assets.json \
+               && jq -e 'map(select((.name // "") == "lanchat.zip")) | length > 0' gitee_assets.json > /dev/null; then
+              ASSET_OK=true
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              break
+            fi
+            echo "Release 附件 lanchat.zip 尚未同步，第 $attempt 次重试，等待 10 秒..."
+            sleep 10
+          done
+          [ "$ASSET_OK" = "true" ] || {
+            echo "::error::Release 存在但没有 lanchat.zip 附件，已重试 10 次"; cat gitee_assets.json 2>/dev/null || true; exit 1; }
 
           echo "✅ 已核实 tag=$TAG / release_id=$VER_ID / lanchat.zip 已挂载 / prerelease=$PRE"
           echo "仓库主页右侧「发行版」：https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}"

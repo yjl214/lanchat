@@ -26,7 +26,7 @@
 - 下载最新版发布【[GitHub跳转](https://github.com/yjl214/lanchat/releases/latest)】【[Gitee跳转](https://gitee.com/baiyangw214/lanchat/releases/latest)】中的 `lanchat.zip`，解压后运行其中的 `lanchat.exe` 即可
     - 会自动在后台下载 CS1.6 且不影响使用
     - 开始运行时需要设置昵称
-- `lanchat.zip` 中已附带 `config.toml`，解压后需与 `lanchat.exe` 保持在同一目录
+- `lanchat.zip` 中已附带 `7zr.exe`，解压后需与 `lanchat.exe` 保持在同一目录；`config.toml` 首次启动时自动生成
 
 #### 配置文件
 
