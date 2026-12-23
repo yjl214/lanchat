@@ -484,7 +484,8 @@ class CSDownloader:
     ACTIVE_STATES = ("resolving", "downloading", "extracting")
 
     def __init__(self, base_dir, *, archive_url="", archive_name="CS1_6.7z",
-                 dir_name="CS1_6", exe_names=("cs1.6.exe", "hl.exe"),
+                 dir_name="CS1_6",
+                 exe_names=("!!启动游戏.exe", "cs1.6.exe", "hl.exe"),
                  stamp_name=".extracted", magic="LANCHAT-V5",
                  share_url="", share_password="", resolve_kw=None):
         self.base_dir = base_dir

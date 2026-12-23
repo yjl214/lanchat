@@ -116,7 +116,7 @@ archive_name = "CS1_6.7z"
 # 解压后的目录名
 dir_name = "CS1_6"
 # 解压目录中的启动程序，按顺序查找
-exe_names = ["cs1.6.exe", "hl.exe"]
+exe_names = ["!!启动游戏.exe", "cs1.6.exe", "hl.exe"]
 # 解压完成的标记文件名
 stamp_name = ".extracted"
 
@@ -158,7 +158,7 @@ try:
     CS_DIR_NAME = str(_cs_config.get("dir_name", "CS1_6") or "CS1_6")
     CS_EXE_NAMES = tuple(
         str(name) for name in (_cs_config.get("exe_names")
-                               or ["cs1.6.exe", "hl.exe"]))
+                               or ["!!启动游戏.exe", "cs1.6.exe", "hl.exe"]))
     CS_STAMP_NAME = str(_cs_config.get("stamp_name", ".extracted")
                         or ".extracted")
     CS_RESOLVE_KW = {}
