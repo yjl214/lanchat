@@ -235,9 +235,6 @@ jobs:
       - name: Tune TCP (BBR) for slow cross-border upload
         if: steps.guard.outputs.ok == 'true'
         run: |
-          # GitHub 托管 runner 在海外，直连 Gitee 的上传容易受丢包影响而降速；
-          # 启用 BBR + 更大的 socket 缓冲，可提升高 RTT/丢包链路上的单连接吞吐。
-          # 任一调优失败都不阻塞后续上传。
           sudo modprobe tcp_bbr 2>/dev/null || true
           sudo sysctl -w net.core.default_qdisc=fq 2>/dev/null || true
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
@@ -306,10 +303,8 @@ jobs:
               ZERO=$(awk -v d="$DELTA" 'BEGIN{print (d<=0)?1:0}')
               if [ "$ZERO" = "1" ]; then
                 ZERO_SECS=$((ZERO_SECS + TICK))
-                echo "⏱ ${ELAPSED}s | ${PCT}% | ${SPEED} KB/s | 0 KB/s 已持续 ${ZERO_SECS}s / ${STALL_LIMIT}s"
               else
                 ZERO_SECS=0
-                echo "↑ ${ELAPSED}s | ${PCT}% | ${SPEED} KB/s | 停滞计时已重置"
               fi
               if [ "$ZERO_SECS" -ge "$STALL_LIMIT" ]; then
                 echo "::error::上传停滞 ${ZERO_SECS}s，速度持续 0 KB/s，判定失败并终止 curl"
@@ -359,9 +354,6 @@ jobs:
           # 1) Gitee 仓库本身存在吗、默认分支是什么
           DEFAULT=$(jq -r '.default_branch // empty' gitee_repo.json)
           echo "Gitee 默认分支=$DEFAULT / 本工作流 GITEE_BRANCH=$GITEE_BRANCH"
-          if [ -n "$DEFAULT" ] && [ "$DEFAULT" != "$GITEE_BRANCH" ]; then
-            echo "::warning::target_commitish 与默认分支不一致，Gitee 自动建 tag 可能关联失败，请改 GITEE_BRANCH"
-          fi
 
           # 2) 匿名读一次，确认公开可见（私有仓库anon会失败，正好定位「看不到」）
           curl -fsS "$API/tags/$TAG_ENC" > /dev/null \
